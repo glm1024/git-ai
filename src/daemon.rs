@@ -103,6 +103,8 @@ const TRACE_DRAIN_PROBE_EVENT: &str = "git_ai_drain_probe";
 const TRACE_DRAIN_PROBE_ID_FIELD: &str = "git_ai_probe_id";
 const DAEMON_CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const DAEMON_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+// Leave the hook time to report a real error before its 10s process deadline.
+const STRICT_CHECKPOINT_APPLY_TIMEOUT: Duration = Duration::from_secs(8);
 const DAEMON_CONTROL_RECEIVE_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_CHECKPOINT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -196,6 +198,7 @@ struct AcceptedCheckpoint {
     trace_ingest_target: u64,
     body: Vec<u8>,
     reservation: CheckpointIngressReservation,
+    respond_to: Option<oneshot::Sender<Result<(), GitAiError>>>,
 }
 
 #[derive(Debug)]
@@ -1038,6 +1041,7 @@ fn post_conflict_resolution_working_log(
             compute_stats: false,
             recover_attribution: false,
             commit_source: None,
+            observed_branch: None,
         },
         precomputed_parent_diff,
         move |resolution_log| {
@@ -1574,7 +1578,7 @@ fn checkpoint_recovery_evidence_error(
     reason: impl std::fmt::Display,
 ) -> GitAiError {
     GitAiError::EvidenceError(format!(
-        "durable checkpoint {} cannot be replayed safely because {}; original evidence is preserved. Stop the background service, then run `git-ai repair checkpoint-baseline --job-key {}` to preview the evidence backup and FIFO reset",
+        "durable checkpoint {} cannot be replayed safely because {}; original evidence is preserved. For optional manual recovery of the affected evidence, stop the background service, then run `git-ai repair checkpoint-baseline --job-key {}` to preview the evidence backup and FIFO reset",
         job.job_key, reason, job.job_key
     ))
 }
@@ -2196,6 +2200,28 @@ fn rewrite_metric_commits_with_branch(
     }
 }
 
+/// Use only the named ref observed making this exact move. A later checkout
+/// can point a different branch at the very same commit.
+fn observed_commit_branch(
+    cmd: &crate::daemon::domain::NormalizedCommand,
+    old_head: Option<&str>,
+    new_head: &str,
+) -> Option<String> {
+    let mut branches = cmd
+        .ref_changes
+        .iter()
+        .filter(|change| {
+            change.new == new_head
+                && match old_head {
+                    Some(old) => change.old == old,
+                    None => is_zero_oid(&change.old),
+                }
+        })
+        .filter_map(|change| rewrite_metric_branch_for_ref(&change.reference));
+    let first = branches.next()?;
+    branches.all(|branch| branch == first).then_some(first)
+}
+
 fn amend_metric_commits_from_command(
     cmd: &crate::daemon::domain::NormalizedCommand,
     old_head: &str,
@@ -2203,16 +2229,7 @@ fn amend_metric_commits_from_command(
     parent_sha: String,
     authorship_note: String,
 ) -> Vec<crate::authorship::rewrite::RewriteMetricCommit> {
-    // Only the command's exact observed transition can identify this amend's
-    // branch. Repository HEAD can already have moved by side-effect processing.
-    let mut branches = cmd
-        .ref_changes
-        .iter()
-        .filter(|change| change.old == old_head && change.new == new_head)
-        .filter_map(|change| rewrite_metric_branch_for_ref(&change.reference));
-    let branch = branches
-        .next()
-        .and_then(|first| branches.all(|branch| branch == first).then_some(first));
+    let branch = observed_commit_branch(cmd, Some(old_head), new_head);
     let commits = vec![
         crate::authorship::rewrite::RewriteMetricCommit::new(
             new_head.to_string(),
@@ -3249,6 +3266,7 @@ enum FamilySequencerEntry {
         request: Box<CheckpointRequest>,
         receipt_seq: u64,
         reservation: CheckpointIngressReservation,
+        respond_to: Option<oneshot::Sender<Result<(), GitAiError>>>,
     },
     DeferredCheckpointRecovery {
         request: crate::metrics::deferred_checkpoint_jobs::DeferredCheckpointRecoveryRequest,
@@ -5478,7 +5496,7 @@ impl ActorDaemonCoordinator {
         let coordinator = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                let accepted = tokio::select! {
+                let mut accepted = tokio::select! {
                     biased;
                     maybe = rx.recv() => match maybe {
                         Some(accepted) => accepted,
@@ -5498,11 +5516,14 @@ impl ActorDaemonCoordinator {
                     _ = coordinator.wait_for_shutdown() => break,
                 };
                 let receipt_seq = accepted.receipt_seq;
+                let respond_to = accepted.respond_to.take();
                 let prepare = coordinator.prepare_checkpoint_admission(accepted);
                 let caught = std::panic::AssertUnwindSafe(prepare);
                 match futures::FutureExt::catch_unwind(caught).await {
                     Ok(Ok(prepared)) => {
-                        if let Err(error) = coordinator.complete_checkpoint_admission(prepared) {
+                        if let Err(error) =
+                            coordinator.complete_checkpoint_admission(prepared, respond_to)
+                        {
                             tracing::error!(
                                 component = "daemon",
                                 phase = "checkpoint_admission",
@@ -5524,6 +5545,9 @@ impl ActorDaemonCoordinator {
                             %error,
                             "failed preparing accepted checkpoint"
                         );
+                        if let Some(respond_to) = respond_to {
+                            let _ = respond_to.send(Err(error));
+                        }
                         if let Err(accounting_error) =
                             coordinator.complete_failed_checkpoint_admission(receipt_seq)
                         {
@@ -5682,6 +5706,7 @@ impl ActorDaemonCoordinator {
     fn complete_checkpoint_admission(
         self: &Arc<Self>,
         prepared: PreparedCheckpointAdmission,
+        respond_to: Option<oneshot::Sender<Result<(), GitAiError>>>,
     ) -> Result<(), GitAiError> {
         let remaining = {
             let mut sequencers = self.family_sequencers_by_family.lock().map_err(|_| {
@@ -5706,6 +5731,7 @@ impl ActorDaemonCoordinator {
                         request: Box::new(prepared.request),
                         receipt_seq: prepared.receipt_seq,
                         reservation: prepared.reservation,
+                        respond_to,
                     },
                 },
             );
@@ -7164,6 +7190,7 @@ impl ActorDaemonCoordinator {
                     mut request,
                     receipt_seq,
                     reservation: _reservation,
+                    respond_to,
                 } => {
                     let repo_wd = request
                         .files
@@ -7221,7 +7248,11 @@ impl ActorDaemonCoordinator {
                                 Ok(())
                             }
                         } else {
-                            self.register_pending_ai_edits(family, &checkpoint_file_paths);
+                            // Receipt-only callers can already be editing while their
+                            // checkpoint is processed. Strict callers wait for success.
+                            if respond_to.is_none() {
+                                self.register_pending_ai_edits(family, &checkpoint_file_paths);
+                            }
                             Ok(())
                         }
                     } else {
@@ -7267,6 +7298,9 @@ impl ActorDaemonCoordinator {
                                     status = "suppressed",
                                     "checkpoint processing completed"
                                 );
+                                if let Some(respond_to) = respond_to {
+                                    let _ = respond_to.send(Ok(()));
+                                }
                                 continue;
                             }
                         }
@@ -7393,6 +7427,13 @@ impl ActorDaemonCoordinator {
                         self.clear_pending_zcode_edit(family, session, call);
                     }
                     if result.is_ok() {
+                        if respond_to.is_some()
+                            && checkpoint_path_role == PreparedPathRole::WillEdit
+                            && checkpoint_has_agent
+                            && zcode_call.is_none()
+                        {
+                            self.register_pending_ai_edits(family, &checkpoint_file_paths);
+                        }
                         // Clear pending AI edit state once the PostFileEdit completes.
                         if (checkpoint_kind.is_ai() || terminal_failed_tool)
                             && checkpoint_path_role == PreparedPathRole::Edited
@@ -7503,6 +7544,9 @@ impl ActorDaemonCoordinator {
                         duration_ms = checkpoint_duration_ms as u64,
                         "checkpoint processing completed"
                     );
+                    if let Some(respond_to) = respond_to {
+                        let _ = respond_to.send(result.map(|_| ()));
+                    }
                 }
                 FamilySequencerEntry::DeferredCheckpointRecovery {
                     request,
@@ -8830,6 +8874,7 @@ impl ActorDaemonCoordinator {
                             let repo = find_repository_in_path(&worktree)?;
                             let author = repo.effective_author_identity().formatted_or_unknown();
                             let base_opt = base.clone().filter(|b| !b.is_empty() && b != "initial");
+                            let branch = observed_commit_branch(cmd, base_opt.as_deref(), new_head);
                             let commit_source = is_untraced_root_sid(&cmd.root_sid).then_some(
                                 crate::authorship::post_commit::UNTRACED_FIXUP_COMMIT_SOURCE,
                             );
@@ -8866,7 +8911,7 @@ impl ActorDaemonCoordinator {
                                     base_opt.clone(),
                                     new_head.clone(),
                                     author,
-                                    crate::authorship::post_commit::PostCommitOptions::with_recovery(commit_source),
+                                    crate::authorship::post_commit::PostCommitOptions::with_recovery(commit_source, branch.as_deref()),
                                     recovery_file_timestamps.as_ref(),
                                     Some(&recovery_preflight),
                                 )
@@ -8936,9 +8981,12 @@ impl ActorDaemonCoordinator {
                                     author,
                                     recovery_file_timestamps.as_ref(),
                                     Some(&recovery_preflight),
+                                    observed_commit_branch(cmd, Some(old_head), new_head).as_deref(),
                                 )
                             })?;
-                            if crate::authorship::rewrite::rewrite_metrics_enabled() {
+                            if !amend_result.held
+                                && crate::authorship::rewrite::rewrite_metrics_enabled()
+                            {
                                 crate::daemon::rewrite_metrics::persist_rewrite_commit_metrics(
                                     &repo,
                                     amend_metric_commits_from_command(
@@ -9076,12 +9124,14 @@ impl ActorDaemonCoordinator {
                             if repo.storage.has_working_log(old) {
                                 let author =
                                     repo.effective_author_identity().formatted_or_unknown();
-                                crate::authorship::post_commit::post_commit_from_working_log(
+                                let branch = observed_commit_branch(cmd, Some(old), new);
+                                crate::authorship::post_commit::post_commit_from_working_log_with_transform_and_options(
                                     &repo,
                                     Some(old.to_string()),
                                     new.to_string(),
                                     author,
-                                    true,
+                                    crate::authorship::post_commit::PostCommitOptions::with_recovery(None, branch.as_deref()),
+                                    Ok,
                                 )?;
                             }
                             repo.storage.rename_working_log(old, new)?;
@@ -9511,7 +9561,7 @@ impl ActorDaemonCoordinator {
                     .collect();
                 if !blocked.is_empty() {
                     let blocked_message = format!(
-                        "{} checkpoint(s) are blocked by unverifiable evidence. Original evidence is preserved. Stop the background service, then run `git-ai repair checkpoint-baseline --job-key <printed-key>` to preview an evidence-backed FIFO reset. {}",
+                        "{} checkpoint(s) are blocked by unverifiable evidence. Original evidence is preserved. Checkpoints with independent verified baselines can continue. {}",
                         blocked.len(),
                         result.blocked_checkpoint_reasons.join(" | ")
                     );
@@ -9680,7 +9730,7 @@ impl ActorDaemonCoordinator {
             .bash_sessions
             .lock()
             .map_err(|_| GitAiError::Generic("Bash sessions lock poisoned".into()))?;
-        match state.get_session(session, &pre.tool_use_id) {
+        match state.get_session(session, &pre.tool_use_id, Some(worktree)) {
             Some(current)
                 if pre.has_snapshot
                     && current.started_at_ns == pre.started_at_ns
@@ -9731,8 +9781,9 @@ impl ActorDaemonCoordinator {
             metadata,
         })?;
         drop(db);
-        state.end_session(session, &pre.tool_use_id);
+        state.end_session(session, &pre.tool_use_id, worktree);
         drop(state);
+        crate::metrics::commit_evidence::retire_call(worktree, "zcode", session, &pre.tool_use_id)?;
         self.clear_pending_zcode_edit(family, session, &pre.tool_use_id);
         Ok(())
     }
@@ -9894,9 +9945,11 @@ impl ActorDaemonCoordinator {
                     .map(|v| ControlResponse::ok(None, Some(v)))
                     .map_err(GitAiError::from)
             }
-            ControlRequest::CheckpointRun { .. } => Err(GitAiError::Generic(
-                "checkpoint.run requires the framed checkpoint transport".to_string(),
-            )),
+            ControlRequest::CheckpointRun { .. } | ControlRequest::CheckpointRunApplied { .. } => {
+                Err(GitAiError::Generic(
+                    "checkpoint.run requires the framed checkpoint transport".to_string(),
+                ))
+            }
             ControlRequest::AgentSessionActivity { activity } => {
                 if activity.context.agent_id.tool != "zcode"
                     || activity.context.agent_id.id != activity.context.external_session_id
@@ -10025,6 +10078,18 @@ impl ActorDaemonCoordinator {
                     .map(|v| ControlResponse::ok(None, Some(v)))
                     .map_err(GitAiError::from)
             }
+            ControlRequest::CheckpointCallClosed {
+                cwd,
+                session,
+                call,
+                integration,
+            } => crate::metrics::commit_evidence::retire_call(
+                &Self::worktree_state_key(Path::new(&cwd)),
+                &integration,
+                &session,
+                &call,
+            )
+            .map(|()| ControlResponse::ok(None, None)),
             ControlRequest::BashSessionStart {
                 repo_work_dir,
                 original_cwd,
@@ -10075,6 +10140,16 @@ impl ActorDaemonCoordinator {
                     tracing::debug!("failed to persist bash session start: {}", error);
                 }
 
+                if matches!(agent_id.tool.as_str(), "kilo" | "opencode")
+                    && let Err(error) = crate::metrics::commit_evidence::save_bash_snapshot(
+                        &worktree_key,
+                        &session_id,
+                        &tool_use_id,
+                        &stat_snapshot,
+                    )
+                {
+                    return ControlResponse::err(error.to_string());
+                }
                 let mut state = self.bash_sessions.lock().unwrap();
                 state.start_session(crate::daemon::bash_sessions::BashSessionStart {
                     session_id,
@@ -10111,11 +10186,14 @@ impl ActorDaemonCoordinator {
                     None
                 };
                 let mut state = self.bash_sessions.lock().unwrap();
+                let ending_worktree = Self::worktree_state_key(Path::new(&repo_work_dir));
                 if let Some(expected) = metadata
                     .get("zcode_expected_pre_started_at_ns")
                     .and_then(|value| value.parse::<u128>().ok())
                 {
-                    if let Some(current) = state.get_session(&session_id, &tool_use_id) {
+                    if let Some(current) =
+                        state.get_session(&session_id, &tool_use_id, Some(&ending_worktree))
+                    {
                         if current.started_at_ns != expected
                             || metadata
                                 .get("zcode_expected_pre_trace_id")
@@ -10160,9 +10238,11 @@ impl ActorDaemonCoordinator {
                 let keep_frozen_until_persisted = agent_id.tool == "zcode";
                 let ending_key = (session_id.clone(), tool_use_id.clone());
                 let session = if keep_frozen_until_persisted {
-                    state.get_session(&session_id, &tool_use_id).cloned()
+                    state
+                        .get_session(&session_id, &tool_use_id, Some(&ending_worktree))
+                        .cloned()
                 } else {
-                    state.end_session(&session_id, &tool_use_id)
+                    state.end_session(&session_id, &tool_use_id, &ending_worktree)
                 };
 
                 let worktree_key = session
@@ -10235,12 +10315,17 @@ impl ActorDaemonCoordinator {
                     tracing::debug!("failed to persist bash session end: {}", error);
                 }
                 if keep_frozen_until_persisted {
-                    state.end_session(&ending_key.0, &ending_key.1);
+                    state.end_session(&ending_key.0, &ending_key.1, &ending_worktree);
                 }
                 drop(state);
                 if let Some((worktree, session, call)) = cleanup_call
                     && let Ok(family) = self.backend.resolve_family(Path::new(&worktree))
                 {
+                    if let Err(error) = crate::metrics::commit_evidence::retire_call(
+                        &worktree, "zcode", &session, &call,
+                    ) {
+                        return ControlResponse::err(error.to_string());
+                    }
                     self.clear_pending_zcode_edit(&family.0, &session, &call);
                 }
                 Ok(ControlResponse::ok(None, None))
@@ -10363,26 +10448,44 @@ impl ActorDaemonCoordinator {
                 Ok(response)
             }
             ControlRequest::BashSnapshotQuery {
+                repo_work_dir,
                 session_id,
                 tool_use_id,
                 expected_started_at_ns,
                 expected_start_trace_id,
             } => {
-                let state = self.bash_sessions.lock().unwrap();
-                let snapshot = state
-                    .get_session(&session_id, &tool_use_id)
+                let worktree = repo_work_dir.map(|r| Self::worktree_state_key(Path::new(&r)));
+                let mut snapshot = self
+                    .bash_sessions
+                    .lock()
+                    .unwrap()
+                    .get_session(&session_id, &tool_use_id, worktree.as_deref())
                     .filter(|pre| {
                         expected_started_at_ns.is_none_or(|expected| pre.started_at_ns == expected)
                             && expected_start_trace_id
                                 .as_deref()
                                 .is_none_or(|expected| pre.start_trace_id == expected)
                     })
-                    .map(|pre| &pre.stat_snapshot);
+                    .map(|pre| pre.stat_snapshot.clone());
+                if snapshot.is_none()
+                    && expected_started_at_ns.is_none()
+                    && expected_start_trace_id.is_none()
+                    && let Some(repo) = worktree.as_deref()
+                {
+                    match crate::metrics::commit_evidence::restore_bash_snapshot(
+                        repo,
+                        &session_id,
+                        &tool_use_id,
+                    ) {
+                        Ok(saved) => snapshot = saved,
+                        Err(e) => return ControlResponse::err(e.to_string()),
+                    }
+                }
                 let response = match snapshot {
                     Some(snapshot) => {
                         let data = serde_json::to_value(BashSnapshotQueryResponse {
                             found: true,
-                            stat_snapshot: Some(snapshot.clone()),
+                            stat_snapshot: Some(snapshot),
                         })
                         .ok();
                         ControlResponse::ok(None, data)
@@ -10765,10 +10868,11 @@ fn handle_control_connection_actor_reader<R: ControlConnection>(
             continue;
         }
         let parsed = serde_json::from_str::<ControlRequest>(trimmed);
+        let require_applied = matches!(&parsed, Ok(ControlRequest::CheckpointRunApplied { .. }));
         if !uses_idle_timeout
             && matches!(
                 &parsed,
-                Ok(request) if !matches!(request, ControlRequest::CheckpointRun { .. })
+                Ok(request) if !matches!(request, ControlRequest::CheckpointRun { .. } | ControlRequest::CheckpointRunApplied { .. })
             )
         {
             if !apply_control_receive_timeout(reader, DAEMON_CONTROL_IDLE_TIMEOUT) {
@@ -10778,7 +10882,10 @@ fn handle_control_connection_actor_reader<R: ControlConnection>(
         }
         let mut shutdown_after_response = false;
         let response = match parsed {
-            Ok(ControlRequest::CheckpointRun { body_bytes }) => {
+            Ok(
+                ControlRequest::CheckpointRun { body_bytes }
+                | ControlRequest::CheckpointRunApplied { body_bytes },
+            ) => {
                 if !coordinator.accepting_checkpoints.load(Ordering::Acquire) {
                     let acceptance_closed = {
                         let _sequencers =
@@ -10941,6 +11048,12 @@ fn handle_control_connection_actor_reader<R: ControlConnection>(
                         continue;
                     }
                 };
+                let (respond_to, completion) = if require_applied {
+                    let (tx, rx) = oneshot::channel();
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
                 let receipt_seq = {
                     let _sequencers =
                         coordinator
@@ -10971,6 +11084,7 @@ fn handle_control_connection_actor_reader<R: ControlConnection>(
                             trace_ingest_target,
                             body,
                             reservation,
+                            respond_to,
                         });
                         Some(receipt_seq)
                     } else {
@@ -10986,7 +11100,14 @@ fn handle_control_connection_actor_reader<R: ControlConnection>(
                             retained_bytes = body_bytes,
                             "checkpoint received into bounded ingress"
                         );
-                        ControlResponse::ok(Some(receipt_seq), None)
+                        if let Some(completion) = completion {
+                            // Only this control connection waits. Ingress, the family actor
+                            // and the durable job keep running if the client disconnects.
+                            runtime_handle
+                                .block_on(checkpoint_application_response(receipt_seq, completion))
+                        } else {
+                            ControlResponse::ok(Some(receipt_seq), None)
+                        }
                     }
                     None => ControlResponse::err("daemon is shutting down"),
                 }
@@ -11028,6 +11149,24 @@ fn handle_control_connection_actor_reader<R: ControlConnection>(
         write_result?;
     }
     Ok(())
+}
+
+async fn checkpoint_application_response(
+    receipt_seq: u64,
+    completion: oneshot::Receiver<Result<(), GitAiError>>,
+) -> ControlResponse {
+    let budget =
+        strict_checkpoint_apply_timeout(checkpoint_control_timeout_uses_ci_or_test_budget());
+    match tokio::time::timeout(budget, completion).await {
+        Ok(Ok(Ok(()))) => ControlResponse::ok(Some(receipt_seq), Some(json!({ "applied": true }))),
+        Ok(Ok(Err(error))) => ControlResponse::err(error.to_string()),
+        Ok(Err(_)) => {
+            ControlResponse::err("daemon stopped before checkpoint application could be confirmed")
+        }
+        Err(_) => ControlResponse::err(
+            "timed out waiting for checkpoint application; its outcome is unconfirmed",
+        ),
+    }
 }
 
 fn write_control_response<W: Write>(
@@ -12584,6 +12723,14 @@ fn checkpoint_control_timeout_uses_ci_or_test_budget() -> bool {
         || std::env::var_os("CI").is_some()
 }
 
+fn strict_checkpoint_apply_timeout(use_ci_or_test_budget: bool) -> Duration {
+    if use_ci_or_test_budget {
+        DAEMON_CHECKPOINT_RESPONSE_TIMEOUT
+    } else {
+        STRICT_CHECKPOINT_APPLY_TIMEOUT
+    }
+}
+
 fn checkpoint_control_response_timeout(
     request: &ControlRequest,
     use_ci_or_test_budget: bool,
@@ -12598,6 +12745,9 @@ fn checkpoint_control_response_timeout(
             DAEMON_CHECKPOINT_RESPONSE_TIMEOUT
         }
         ControlRequest::CheckpointRun { .. } => DAEMON_CONTROL_RESPONSE_TIMEOUT,
+        ControlRequest::CheckpointRunApplied { .. } => {
+            strict_checkpoint_apply_timeout(use_ci_or_test_budget) + Duration::from_secs(1)
+        }
         ControlRequest::SyncFamily { .. } if use_ci_or_test_budget => {
             DAEMON_CHECKPOINT_RESPONSE_TIMEOUT
         }
@@ -12947,34 +13097,50 @@ pub fn send_checkpoint_request_with_timeout(
     request: &CheckpointRequest,
     timeout: Duration,
 ) -> Result<ControlResponse, GitAiError> {
-    send_checkpoint_request_with_timeouts(socket_path, request, timeout, timeout)
+    send_checkpoint_request_with_timeouts(socket_path, request, false, timeout, timeout)
 }
 
 pub fn send_checkpoint_request(
     socket_path: &Path,
     request: &CheckpointRequest,
 ) -> Result<ControlResponse, GitAiError> {
+    send_checkpoint_for_hook(socket_path, request, false)
+}
+
+pub(crate) fn send_checkpoint_for_hook(
+    socket_path: &Path,
+    request: &CheckpointRequest,
+    require_applied: bool,
+) -> Result<ControlResponse, GitAiError> {
+    let header = checkpoint_header(require_applied, 0);
     send_checkpoint_request_with_timeouts(
         socket_path,
         request,
+        require_applied,
         DAEMON_CONTROL_CONNECT_TIMEOUT,
-        checkpoint_control_response_timeout(
-            &ControlRequest::CheckpointRun { body_bytes: 0 },
-            checkpoint_control_timeout_uses_ci_or_test_budget(),
-        ),
+        control_request_response_timeout(&header),
     )
+}
+
+fn checkpoint_header(require_applied: bool, body_bytes: u64) -> ControlRequest {
+    if require_applied {
+        ControlRequest::CheckpointRunApplied { body_bytes }
+    } else {
+        ControlRequest::CheckpointRun { body_bytes }
+    }
 }
 
 fn send_checkpoint_request_with_timeouts(
     socket_path: &Path,
     request: &CheckpointRequest,
+    require_applied: bool,
     connect_timeout: Duration,
     response_timeout: Duration,
 ) -> Result<ControlResponse, GitAiError> {
     let body = serde_json::to_vec(request)?;
     let body_bytes = u64::try_from(body.len())
         .map_err(|_| GitAiError::Generic("checkpoint body length exceeds u64".to_string()))?;
-    let header = ControlRequest::CheckpointRun { body_bytes };
+    let header = checkpoint_header(require_applied, body_bytes);
 
     let mut stream = open_local_socket_stream_with_timeout(socket_path, connect_timeout)?;
     set_daemon_client_stream_timeouts(&mut stream, socket_path, response_timeout)?;
@@ -13011,7 +13177,20 @@ fn send_checkpoint_request_with_timeouts(
             "empty daemon checkpoint response".to_string(),
         ));
     }
-    serde_json::from_str(response_line.trim()).map_err(GitAiError::from)
+    let response: ControlResponse = serde_json::from_str(response_line.trim())?;
+    if require_applied
+        && response.ok
+        && response
+            .data
+            .as_ref()
+            .and_then(|data| data["applied"].as_bool())
+            != Some(true)
+    {
+        return Err(GitAiError::Generic(
+            "daemon omitted checkpoint application confirmation; restart the matching Git AI background service".into(),
+        ));
+    }
+    Ok(response)
 }
 
 pub fn send_control_request_fire_and_forget(
@@ -13431,6 +13610,7 @@ mod tests {
             author: "Recovery Test <recovery@example.com>".to_string(),
         };
         let job = crate::metrics::deferred_checkpoint_jobs::ClaimedDeferredCheckpointJob {
+            bypassed_predecessor: false,
             id: 1,
             job_key,
             lease_token: "test-lease".to_string(),
@@ -13676,7 +13856,7 @@ mod tests {
                 crate::metrics::deferred_checkpoint_jobs::enqueue_request(
                     &mut applied_request,
                     "dead-daemon",
-                )
+        )
                 .unwrap()
                 .unwrap();
             let mut unapplied_request = durable_pre_request(&unapplied_repo, "unapplied-call");
@@ -13684,7 +13864,7 @@ mod tests {
                 crate::metrics::deferred_checkpoint_jobs::enqueue_request(
                     &mut unapplied_request,
                     "dead-daemon",
-                )
+        )
                 .unwrap()
                 .unwrap();
 
@@ -13888,7 +14068,7 @@ mod tests {
                 crate::metrics::deferred_checkpoint_jobs::enqueue_request(
                     &mut active_request,
                     "current-daemon",
-                )
+        )
                 .unwrap()
                 .unwrap();
             let active_claimed = {
@@ -14006,7 +14186,7 @@ mod tests {
                 crate::metrics::deferred_checkpoint_jobs::enqueue_request(
                     &mut crashed_request,
                     "dead-daemon",
-                )
+        )
                 .unwrap()
                 .unwrap();
             {
@@ -14046,7 +14226,7 @@ mod tests {
                 crate::metrics::deferred_checkpoint_jobs::enqueue_request(
                     &mut stale_request,
                     "dead-daemon",
-                )
+        )
                 .unwrap()
                 .unwrap();
             {

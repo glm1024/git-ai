@@ -21,10 +21,10 @@ identity, paths, runtime dimensions, and checkpoint preset separate.
 The generated plugin calls:
 
 ```text
-git-ai checkpoint kilo --hook-input stdin
+git-ai checkpoint kilo --strict-errors --hook-input stdin
 ```
 
-It tracks Kilo's built-in file edit/write/patch tools and bash/shell changes.
+It tracks Kilo's built-in file edit/write/patch tools and bash/shell changes. When Kilo opens the parent of several checkouts, Bash commands that name a direct child checkout (for example, `cd ics-base` or `ics-base/src/file.ts`) are tracked in that checkout. For local `bash helper.sh file` calls, a simple single-file `printf` redirection into a registered submodule can also be verified against the observed bytes. An opaque helper with a uniquely identified file argument, or a concurrent edit to the same verified target, can leave the commit marked `evidence_missing`. Files with no reliable target or writer remain unattributed. If an external commit or amend runs before the tool finishes, Git returns normally and Git AI reconciles that commit after the callback.
 Each checkpoint carries the Kilo runtime channel (`vscode`, `jetbrains`, or
 `cli`), editor name when available, the active Kilo database path, and the raw
 Kilo session ID. Git AI reads the matching session and transcript from Kilo's
@@ -70,8 +70,9 @@ plugin is loaded.
 - `GIT_AI_KILO_CONFIG_HOME` is a scoped installer/managed-deployment override;
   it has highest precedence and must point at the Kilo config root that
   contains `plugin/`.
-- `GIT_AI_KILO_DEBUG=1` enables hook diagnostics without changing failure
-  isolation: Kilo edits are never blocked by Git AI errors.
+- A checkpoint error is logged and Kilo proceeds with the edit. A failed
+  pre-edit capture skips attribution for that call. Each new call attempts
+  capture again. Set `GIT_AI_KILO_DEBUG=1` for additional diagnostics.
 
 The production backend can receive Kilo v7 Git AI events directly in
 `official` mode. Shadow ingestion is not a prerequisite. Keep the existing

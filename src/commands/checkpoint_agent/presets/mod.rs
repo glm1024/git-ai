@@ -31,6 +31,27 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// A scoped shell helper proves at most one file. Only the pre hook supplies the
+/// expected output; a reconstructed post cannot replace that prediction.
+#[derive(Debug, Deserialize)]
+struct HelperProof {
+    script: String,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+impl HelperProof {
+    fn attach(self, metadata: &mut HashMap<String, String>) {
+        metadata.insert("helper_script_sha256".into(), self.script);
+        if let Some(digest) = self.before {
+            metadata.insert("helper_content_sha256".into(), digest);
+        }
+        if let Some(digest) = self.after {
+            metadata.insert("helper_result_sha256".into(), digest);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresetContext {
     pub agent_id: AgentId,
@@ -42,6 +63,11 @@ pub struct PresetContext {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ParsedHookEvent {
+    ClosedCall {
+        cwd: String,
+        session: String,
+        call: String,
+    },
     PreFileEdit(PreFileEdit),
     PostFileEdit(PostFileEdit),
     PreBashCall(PreBashCall),

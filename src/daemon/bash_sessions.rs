@@ -41,7 +41,7 @@ pub(crate) struct ZCodeBashPre {
 
 #[derive(Default)]
 pub struct BashSessionState {
-    sessions: HashMap<(String, String), BashSession>,
+    sessions: HashMap<(String, String, String), BashSession>,
 }
 
 impl BashSessionState {
@@ -57,7 +57,11 @@ impl BashSessionState {
     pub fn start_session(&mut self, session: BashSessionStart) {
         self.prune_stale_sessions();
         self.sessions.insert(
-            (session.session_id, session.tool_use_id),
+            (
+                session.session_id,
+                session.tool_use_id,
+                session.repo_work_dir.clone(),
+            ),
             BashSession {
                 repo_work_dir: session.repo_work_dir,
                 agent_id: session.agent_id,
@@ -74,7 +78,7 @@ impl BashSessionState {
     pub(crate) fn zcode_pres_for_session(&self, repo: &str, session: &str) -> Vec<ZCodeBashPre> {
         self.sessions
             .iter()
-            .filter(|((sid, call), pre)| {
+            .filter(|((sid, call, _), pre)| {
                 sid == session
                     && pre.agent_id.tool == "zcode"
                     && pre.agent_id.id == session
@@ -83,7 +87,7 @@ impl BashSessionState {
                     && pre.stat_snapshot.invocation_key == format!("{sid}:{call}")
             })
             .take(65)
-            .map(|((_, call), pre)| ZCodeBashPre {
+            .map(|((_, call, _), pre)| ZCodeBashPre {
                 has_snapshot: true,
                 tool_use_id: call.clone(),
                 agent_id: pre.agent_id.clone(),
@@ -94,28 +98,34 @@ impl BashSessionState {
             .collect()
     }
 
-    pub(crate) fn get_session(&self, session_id: &str, call: &str) -> Option<&BashSession> {
-        self.sessions.get(&(session_id.into(), call.into()))
+    pub(crate) fn get_session(
+        &self,
+        session: &str,
+        call: &str,
+        repo: Option<&str>,
+    ) -> Option<&BashSession> {
+        if let Some(repo) = repo {
+            return self
+                .sessions
+                .get(&(session.into(), call.into(), repo.into()));
+        }
+        // Old clients have no repo on the wire. Only an unambiguous call can be returned.
+        let mut matching = self
+            .sessions
+            .iter()
+            .filter(|((s, c, _), _)| s == session && c == call);
+        let (_, first) = matching.next()?;
+        matching.next().is_none().then_some(first)
     }
-
-    pub fn end_session(&mut self, session_id: &str, tool_use_id: &str) -> Option<BashSession> {
+    pub fn end_session(&mut self, session: &str, call: &str, repo: &str) -> Option<BashSession> {
         self.sessions
-            .remove(&(session_id.to_string(), tool_use_id.to_string()))
+            .remove(&(session.into(), call.into(), repo.into()))
     }
-
     pub fn query_active_for_repo(
         &self,
-        repo_work_dir: &str,
-    ) -> Option<(&(String, String), &BashSession)> {
-        self.sessions
-            .iter()
-            .find(|(_, s)| s.repo_work_dir == repo_work_dir)
-    }
-
-    pub fn get_snapshot(&self, session_id: &str, tool_use_id: &str) -> Option<&StatSnapshot> {
-        self.sessions
-            .get(&(session_id.to_string(), tool_use_id.to_string()))
-            .map(|s| &s.stat_snapshot)
+        repo: &str,
+    ) -> Option<(&(String, String, String), &BashSession)> {
+        self.sessions.iter().find(|(_, s)| s.repo_work_dir == repo)
     }
 }
 

@@ -26,7 +26,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Current schema version (must match MIGRATIONS.len())
-const SCHEMA_VERSION: usize = 17;
+const SCHEMA_VERSION: usize = 20;
 
 // This value is part of the metrics retry index schema. Changing it requires a
 // migration that rebuilds `metrics_retryable` with the same literal used by
@@ -249,6 +249,10 @@ const MIGRATIONS: &[&str] = &[
     "",
     // 16 -> 17: preserve the observed commit source through deferred retries.
     "",
+    // 17 -> 18: index the frozen working-log baseline of outstanding checkpoints.
+    crate::metrics::deferred_checkpoint_jobs::CHECKPOINT_ORDER_INDEX_SQL,
+    crate::metrics::commit_evidence::SCHEMA,
+    crate::metrics::commit_evidence::GAP_SCHEMA,
 ];
 
 /// Global database singleton
@@ -699,6 +703,21 @@ impl MetricsDatabase {
                 "deferred_commit_metric_jobs",
                 "commit_source",
                 crate::metrics::deferred_commit_jobs::ADD_COMMIT_SOURCE_SQL,
+            )?;
+        }
+        if from_version == 17 {
+            self.add_column_if_missing(
+                "deferred_checkpoint_jobs",
+                "ordering_base",
+                "ALTER TABLE deferred_checkpoint_jobs ADD COLUMN ordering_base TEXT",
+            )?;
+            self.add_column_if_missing(
+                "deferred_checkpoint_jobs",
+                "applied_pre_worktree_key",
+                "ALTER TABLE deferred_checkpoint_jobs ADD COLUMN applied_pre_worktree_key TEXT",
+            )?;
+            crate::metrics::deferred_checkpoint_jobs::backfill_checkpoint_ordering_bases(
+                &mut self.conn,
             )?;
         }
         // Version 6 is the first schema containing session_activity. Add the
@@ -6919,6 +6938,88 @@ mod tests {
             )
             .unwrap();
         assert!(due_index_sql.contains("blocked_evidence = 0"));
+    }
+
+    #[test]
+    fn test_v19_upgrade_keeps_the_original_blocked_job_without_inventing_gap_paths() {
+        let (mut db, _temp_dir) = create_test_db();
+        db.conn.execute_batch("DROP TRIGGER clear_helper_proof;
+            DROP TABLE helper_write_proofs; DROP TABLE uncollected_edit_paths; DROP TABLE commit_uncollected_paths;
+            UPDATE schema_metadata SET value='19' WHERE key='version';
+            INSERT INTO deferred_checkpoint_jobs(job_key,repo_identity,repository_workdir,integration,
+                external_session_id,external_tool_use_id,phase,request_shape_sha256,request_evidence_sha256,
+                request_json,metrics_context_json,observed_at_ms,created_at,updated_at,blocked_evidence)
+                VALUES('legacy','repo','worktree','kilo-v7','session','call','pre','shape','hash',
+                'frozen evidence','{}',1,1,1,1);").unwrap();
+        db.initialize_schema().unwrap();
+        let (payload,blocked,state,gaps):(String,bool,String,i64)=db.conn.query_row(
+            "SELECT request_json,blocked_evidence,state,(SELECT count(*) FROM uncollected_edit_paths)
+             FROM deferred_checkpoint_jobs WHERE job_key='legacy'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(
+            (payload.as_str(), blocked, state.as_str(), gaps),
+            ("frozen evidence", true, "pending", 0)
+        );
+    }
+
+    #[test]
+    fn test_migrates_version_17_checkpoint_baselines_without_rewriting_evidence() {
+        let (mut db, _temp_dir) = create_test_db();
+        db.conn
+            .execute_batch(
+                "
+            DROP INDEX deferred_checkpoint_active_base;
+            ALTER TABLE deferred_checkpoint_jobs DROP COLUMN ordering_base;
+            ALTER TABLE deferred_checkpoint_jobs DROP COLUMN applied_pre_worktree_key;
+            UPDATE schema_metadata SET value='17' WHERE key='version';
+        ",
+            )
+            .unwrap();
+        let sha = "a".repeat(40);
+        for (index, mode) in [
+            "valid",
+            "corrupt",
+            "different-prepared",
+            "mixed",
+            "wrong-trace",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let key = format!("{index:064x}");
+            let mut request = serde_json::json!({
+                "trace_id": format!("checkpoint-job:{key}"),
+                "files":[{"base_commit":{"Sha":sha}}]
+            });
+            if *mode == "mixed" {
+                request["files"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"base_commit":"Initial"}));
+            }
+            if *mode == "wrong-trace" {
+                request["trace_id"] = serde_json::json!("wrong");
+            }
+            let raw = if *mode == "corrupt" {
+                "{".into()
+            } else {
+                request.to_string()
+            };
+            let prepared = (*mode == "different-prepared")
+                .then(|| serde_json::json!({"base_commit":"initial"}).to_string());
+            db.conn.execute("INSERT INTO deferred_checkpoint_jobs (
+                job_key,repo_identity,repository_workdir,integration,external_session_id,external_tool_use_id,
+                phase,request_shape_sha256,request_evidence_sha256,request_json,metrics_context_json,
+                prepared_checkpoint_json,observed_at_ms,created_at,updated_at,blocked_evidence,blocked_reason)
+                VALUES (?1,'repo','d:/repo','kilo','s',?2,'pre','shape','evidence',?3,'{}',?4,1,1,1,1,'preserved')",
+                params![key, mode, raw, prepared]).unwrap();
+        }
+        db.initialize_schema().unwrap();
+        db.initialize_schema().unwrap();
+        let rows: (i64,i64,i64) = db.conn.query_row(
+            "SELECT count(*),count(ordering_base),sum(CASE WHEN external_tool_use_id='valid' AND ordering_base=?1 THEN 1 ELSE 0 END)
+             FROM deferred_checkpoint_jobs WHERE blocked_evidence=1 AND blocked_reason='preserved'
+             AND request_json!='' AND state='pending' AND metric_ids_json='[]'", [&sha], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(rows, (5, 1, 1));
     }
 
     #[test]

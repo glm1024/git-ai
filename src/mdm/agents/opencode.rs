@@ -321,9 +321,7 @@ mod tests {
         assert!(content.contains("session_id"));
         assert!(content.contains("PreToolUse"));
         assert!(content.contains("PostToolUse"));
-        assert!(content.contains("failClosedHook"));
-        assert!(!content.contains("swallowHookErrors"));
-        assert!(content.contains("throw failure"));
+        assert!(content.contains("pre-tool checkpoint failed"));
     }
 
     #[test]
@@ -414,7 +412,7 @@ mod tests {
 
     #[test]
     fn test_opencode_plugin_does_not_fallback_from_non_git_bash_cwd() {
-        assert!(OPENCODE_PLUGIN_CONTENT.contains(": await findGitRepo(toolCwd)"));
+        assert!(OPENCODE_PLUGIN_CONTENT.contains("const own = await findGitRepo(cwd)"));
         assert!(!OPENCODE_PLUGIN_CONTENT.contains("findGitRepoOnce(defaultCwd)"));
         assert!(!OPENCODE_PLUGIN_CONTENT.contains("findGitRepoOnce(process.cwd())"));
     }

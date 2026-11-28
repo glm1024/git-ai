@@ -73,7 +73,33 @@ pub fn stats_command(
         refname
     );
 
-    let authorship_log = wait_for_recent_authorship(repo, &target)?;
+    let mut pending = crate::metrics::commit_evidence::status(repo, &target)?;
+    let authorship_log = if pending.is_none() {
+        let note = wait_for_recent_authorship(repo, &target)?;
+        if note.is_none() {
+            // The commit actor can register a pending SHA while stats awaits its note.
+            pending = crate::metrics::commit_evidence::status(repo, &target)?;
+        }
+        note
+    } else {
+        None
+    };
+    if let Some(state) = pending {
+        let status = if state == "missing" {
+            "evidence_missing"
+        } else {
+            "pending"
+        };
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"commit_sha":target,"attribution_status":status})
+            );
+        } else {
+            println!("Commit {target}: attribution {status}");
+        }
+        return Ok(());
+    }
     let stats = stats_for_commit_stats_with_authorship(
         repo,
         &target,

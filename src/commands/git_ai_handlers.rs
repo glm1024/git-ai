@@ -342,6 +342,9 @@ fn print_help() {
     eprintln!(
         "    --strict-errors             Return non-zero when checkpoint parsing or persistence fails"
     );
+    eprintln!(
+        "    --agent-hook                Require the same checkpoint evidence and report failures on stderr while allowing the agent to continue"
+    );
     eprintln!("    human [pathspecs...]             Untracked/legacy human checkpoint");
     eprintln!("    mock_ai [pathspecs...]           Test preset accepting optional file pathspecs");
     eprintln!("    mock_known_human [pathspecs...]  Test preset for KnownHuman checkpoints");
@@ -427,6 +430,9 @@ fn handle_checkpoint(args: &[String]) {
 
     let mut hook_input = None;
     let strict_errors = args.iter().any(|arg| arg == "--strict-errors");
+    // A process hook's exit status controls the agent. Both modes require
+    // applied evidence; only an explicit diagnostic caller needs a nonzero exit.
+    let require_applied = strict_errors || args.iter().any(|arg| arg == "--agent-hook");
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -510,7 +516,7 @@ fn handle_checkpoint(args: &[String]) {
     }
 
     let t_orchestrator = std::time::Instant::now();
-    let execute_checkpoint = if strict_errors {
+    let execute_checkpoint = if require_applied {
         crate::commands::checkpoint_agent::orchestrator::execute_preset_checkpoint_strict
     } else {
         crate::commands::checkpoint_agent::orchestrator::execute_preset_checkpoint
@@ -613,8 +619,11 @@ fn handle_checkpoint(args: &[String]) {
     let mut sent_count = 0u64;
     for request in requests {
         let t_send = std::time::Instant::now();
-        let send_result =
-            crate::daemon::send_checkpoint_request(&config.control_socket_path, &request);
+        let send_result = crate::daemon::send_checkpoint_for_hook(
+            &config.control_socket_path,
+            &request,
+            require_applied,
+        );
         if perf {
             eprintln!(
                 "[perf] checkpoint: ipc_send={:.1}ms",

@@ -108,6 +108,38 @@ fn merge_metric_commit_context(target: &mut RewriteMetricCommit, source: Rewrite
     }
 }
 
+pub(crate) fn build_pending_amend_events(
+    repo: &Repository,
+    mut commit: RewriteMetricCommit,
+    spec: &crate::metrics::deferred_commit_jobs::DeferredCommitMetricJobSpec,
+) -> Result<Vec<MetricEvent>, GitAiError> {
+    let base = if spec.parent_sha == "initial" {
+        crate::authorship::diff_base::EMPTY_TREE_SHA
+    } else {
+        &spec.parent_sha
+    };
+    commit.parent_diff = Some(
+        crate::authorship::rewrite::compute_diff_trees_batch(
+            repo,
+            &[(base.to_owned(), commit.new_sha.clone())],
+        )?
+        .pop()
+        .ok_or_else(|| GitAiError::Generic("could not read the replacement commit diff".into()))?,
+    );
+    let attrs = EventAttributes::from_sparse(&serde_json::from_str(&spec.attrs_json)?);
+    let context = RewriteMetricBatchContext {
+        ignore_patterns: serde_json::from_str(&spec.ignore_patterns_json)?,
+        repo_url: attrs.repo_url.flatten(),
+        author: spec.human_author.clone(),
+        custom_attributes_json: attrs.custom_attributes.flatten(),
+    };
+    let mut events = build_mapped_lifecycle_events(&commit, &context)?;
+    if let Some(event) = build_rewrite_committed_metric_event(repo, &commit, &context)? {
+        events.push(event);
+    }
+    Ok(events)
+}
+
 fn build_rewrite_metric_events(
     repo: &Repository,
     metric_commits: &[RewriteMetricCommit],

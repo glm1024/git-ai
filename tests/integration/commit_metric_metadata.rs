@@ -11,6 +11,44 @@ fn looks_like_patch_id(value: &str) -> bool {
 }
 
 #[test]
+fn committed_metric_keeps_the_branch_when_checkout_overtakes_processing() {
+    let (_dir, db) = isolated_metrics_db_path();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_METRICS_DB_PATH", &db),
+        (
+            "GIT_AI_TEST_DELAY_SIDE_EFFECT_MS_FOR_COMMAND",
+            "commit=2500",
+        ),
+        ("RUST_LOG", "info"),
+    ]);
+    repo.git(&["symbolic-ref", "HEAD", "refs/heads/permission"])
+        .unwrap();
+    fs::write(repo.path().join("entry.txt"), "one new line\n").unwrap();
+    let git = |args: &[&str]| repo.git_without_test_sync_for_test(args, &[]).unwrap();
+    git(&["add", "entry.txt"]);
+    git(&["commit", "-m", "commit on permission"]);
+    let sha = git(&["rev-parse", "HEAD"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !repo
+        .daemon_stderr_contents()
+        .contains("test side-effect delay started")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "commit never reached its side-effect pass"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    git(&["checkout", "-b", "later"]);
+    repo.sync_daemon_force();
+    let event = committed_metric_for_commit(&db, sha.trim());
+    assert_eq!(
+        sparse_str(&event.attrs, git_ai::metrics::attrs::attr_pos::BRANCH),
+        Some("permission")
+    );
+}
+
+#[test]
 fn committed_metric_includes_git_author_commit_timestamps_and_patch_id() {
     let (_metrics_db_dir, metrics_db_path) = isolated_metrics_db_path();
     let repo =

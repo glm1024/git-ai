@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS deferred_checkpoint_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_key TEXT NOT NULL UNIQUE,
     repo_identity TEXT NOT NULL,
+    ordering_base TEXT,
+    applied_pre_worktree_key TEXT,
     repository_workdir TEXT NOT NULL,
     integration TEXT NOT NULL,
     external_session_id TEXT NOT NULL,
@@ -78,6 +80,62 @@ CREATE INDEX deferred_checkpoint_jobs_due
     WHERE state != 'done' AND blocked_evidence = 0;
 "#;
 
+pub(crate) const CHECKPOINT_ORDER_INDEX_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS deferred_checkpoint_blocked_order
+    ON deferred_checkpoint_jobs (repo_identity, id)
+    WHERE state = 'pending' AND blocked_evidence = 1;
+CREATE INDEX IF NOT EXISTS deferred_checkpoint_active_order
+    ON deferred_checkpoint_jobs (repo_identity, id)
+    WHERE state != 'done';
+CREATE INDEX IF NOT EXISTS deferred_checkpoint_active_base
+    ON deferred_checkpoint_jobs (repo_identity, ordering_base, id)
+    WHERE state != 'done';
+CREATE INDEX IF NOT EXISTS deferred_checkpoint_active_call
+    ON deferred_checkpoint_jobs (repo_identity, integration, external_session_id, external_tool_use_id, id)
+    WHERE state != 'done';
+"#;
+
+// A healthy queue stays FIFO. Only a permanent predecessor opens this path.
+// Unknown scopes, active writers, a shared working log and phases of the same
+// tool call must remain ordered, even when other baselines are independent.
+const CHECKPOINT_ORDER_READY: &str = r#"
+    NOT EXISTS (
+        SELECT 1 FROM deferred_checkpoint_jobs writer
+        WHERE writer.repo_identity=candidate.repo_identity AND writer.state='processing'
+          AND writer.id!=candidate.id
+    ) AND (NOT EXISTS (
+        SELECT 1 FROM deferred_checkpoint_jobs prior
+        WHERE prior.repo_identity = candidate.repo_identity
+          AND prior.state != 'done' AND prior.id < candidate.id
+    ) OR (
+        candidate.ordering_base IS NOT NULL
+        AND EXISTS (
+            SELECT 1 FROM deferred_checkpoint_jobs blocked
+            WHERE blocked.repo_identity = candidate.repo_identity
+              AND blocked.state = 'pending' AND blocked.blocked_evidence = 1
+              AND blocked.id < candidate.id
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM deferred_checkpoint_jobs prior
+            WHERE prior.repo_identity = candidate.repo_identity
+              AND prior.state != 'done' AND prior.id < candidate.id
+              AND prior.ordering_base IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM deferred_checkpoint_jobs prior
+            WHERE prior.repo_identity = candidate.repo_identity AND prior.ordering_base = candidate.ordering_base
+              AND prior.state != 'done' AND prior.id < candidate.id
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM deferred_checkpoint_jobs prior
+            WHERE prior.repo_identity = candidate.repo_identity AND prior.integration = candidate.integration
+              AND prior.external_session_id = candidate.external_session_id
+              AND prior.external_tool_use_id = candidate.external_tool_use_id
+              AND prior.state != 'done' AND prior.id < candidate.id
+        )
+    ))
+"#;
+
 pub(crate) const JOB_TRACE_PREFIX: &str = "checkpoint-job:";
 const PROCESSING_LEASE_SECS: u64 = 10 * 60;
 const INITIAL_RETRY_BACKOFF_SECS: u64 = 1;
@@ -88,6 +146,7 @@ const DONE_JOB_COMPACTION_BATCH_SIZE: usize = 100;
 
 #[derive(Debug, Clone)]
 pub(crate) struct DeferredCheckpointJobSpec {
+    pub ordering_base: Option<String>,
     pub job_key: String,
     pub repo_identity: String,
     pub repository_workdir: String,
@@ -186,6 +245,7 @@ pub(crate) enum DeferredCheckpointJobExecution<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ClaimedDeferredCheckpointJob {
+    pub bypassed_predecessor: bool,
     #[allow(dead_code)]
     pub id: i64,
     pub job_key: String,
@@ -228,9 +288,102 @@ type DeferredCheckpointJobStatusRow = (
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum DeferredCheckpointPathScope {
+pub(super) enum DeferredCheckpointPathScope {
     Files { paths: Vec<String> },
     BashWildcard,
+}
+
+fn uniform_ordering_base<'a>(
+    mut bases: impl Iterator<Item = &'a crate::commands::checkpoint_agent::orchestrator::BaseCommit>,
+) -> Option<String> {
+    use crate::commands::checkpoint_agent::orchestrator::BaseCommit;
+    match bases.next()? {
+        BaseCommit::Initial if bases.all(|base| matches!(base, BaseCommit::Initial)) => {
+            Some("initial".into())
+        }
+        BaseCommit::Sha(sha) if crate::git::repo_state::is_valid_git_oid(sha)
+            && sha.bytes().any(|b| b != b'0')
+            && bases.all(|base| matches!(base, BaseCommit::Sha(other) if sha.eq_ignore_ascii_case(other))) => {
+            Some(sha.to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+fn frozen_ordering_base(key: &str, request: &[u8], prepared: Option<&[u8]>) -> Option<String> {
+    #[derive(Deserialize)]
+    struct FrozenFile {
+        base_commit: crate::commands::checkpoint_agent::orchestrator::BaseCommit,
+    }
+    #[derive(Deserialize)]
+    struct FrozenRequest {
+        trace_id: String,
+        files: Vec<FrozenFile>,
+    }
+    #[derive(Deserialize)]
+    struct PreparedBase {
+        base_commit: String,
+    }
+
+    let request: FrozenRequest = serde_json::from_slice(request).ok()?;
+    if job_key_from_trace_id(&request.trace_id) != Some(key) {
+        return None;
+    }
+    let base = uniform_ordering_base(request.files.iter().map(|f| &f.base_commit))?;
+    if let Some(raw) = prepared {
+        let application: PreparedBase = serde_json::from_slice(raw).ok()?;
+        if !application.base_commit.eq_ignore_ascii_case(&base) {
+            return None;
+        }
+    }
+    Some(base)
+}
+
+// Only scheduling metadata is derived on upgrade. Keep the frozen request,
+// error, leases, and outbox untouched. Unreadable evidence retains repo FIFO.
+pub(crate) fn backfill_checkpoint_ordering_bases(conn: &mut Connection) -> Result<(), GitAiError> {
+    let mut cursor = 0i64;
+    loop {
+        let tx = conn.transaction()?;
+        let ids = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM deferred_checkpoint_jobs
+                WHERE state IN ('pending','processing') AND ordering_base IS NULL AND id > ?1
+                ORDER BY id LIMIT 32",
+            )?;
+            stmt.query_map([cursor], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            cursor = id;
+            let base = tx.query_row(
+                "SELECT job_key, request_json, prepared_checkpoint_json FROM deferred_checkpoint_jobs WHERE id=?1",
+                [id],
+                |row| {
+                    let key: String = row.get(0)?;
+                    let Some(request) = row.get_ref(1)?.as_bytes().ok() else { return Ok(None) };
+                    let prepared = match row.get_ref(2)? {
+                        rusqlite::types::ValueRef::Null => None,
+                        raw => match raw.as_bytes() {
+                            Ok(bytes) => Some(bytes),
+                            Err(_) => return Ok(None),
+                        },
+                    };
+                    Ok(frozen_ordering_base(&key, request, prepared))
+                },
+            )?;
+            if let Some(base) = base {
+                tx.execute(
+                    "UPDATE deferred_checkpoint_jobs SET ordering_base=?1 WHERE id=?2",
+                    params![base, id],
+                )?;
+            }
+        }
+        tx.commit()?;
+    }
 }
 
 impl DeferredCheckpointJobSpec {
@@ -295,6 +448,7 @@ impl DeferredCheckpointJobSpec {
         }
 
         Ok(Some(Self {
+            ordering_base: uniform_ordering_base(request.files.iter().map(|f| &f.base_commit)),
             job_key,
             repo_identity,
             repository_workdir: repository_workdir.to_string_lossy().to_string(),
@@ -436,7 +590,7 @@ fn hash_canonical_json(value: &Value, hasher: &mut Sha256) {
     }
 }
 
-fn stable_job_key(
+pub(super) fn stable_job_key(
     repo_identity: &str,
     integration: &str,
     session_id: &str,
@@ -474,6 +628,17 @@ fn checkpoint_path_scope(
         return Ok(DeferredCheckpointPathScope::BashWildcard);
     }
 
+    if request
+        .metadata
+        .get("bash_empty_post")
+        .is_some_and(|v| v == "true")
+        && request
+            .files
+            .iter()
+            .all(|f| f.content.is_none() && f.path == f.repo_work_dir)
+    {
+        return Ok(DeferredCheckpointPathScope::Files { paths: Vec::new() });
+    }
     let mut paths = BTreeSet::new();
     for file in &request.files {
         let repo = discover_repository_in_path_no_git_exec(&file.repo_work_dir)?;
@@ -495,7 +660,7 @@ fn checkpoint_path_scope(
     })
 }
 
-fn normalize_repo_relative_scope_path(
+pub(super) fn normalize_repo_relative_scope_path(
     repo_workdir: &Path,
     file_path: &Path,
 ) -> Result<String, GitAiError> {
@@ -569,11 +734,17 @@ pub(crate) fn enqueue_request(
     };
     spec.admission_owner = Some(admission_owner.to_string());
     let job_key = spec.job_key.clone();
+    let frozen = super::commit_evidence::freeze_call(&spec, request)?;
     let db = MetricsDatabase::global()?;
     let mut db = db
         .lock()
         .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    enqueue_on_connection(db.deferred_jobs_connection(), &spec, unix_now())?;
+    enqueue_with_evidence(
+        db.deferred_jobs_connection(),
+        &spec,
+        unix_now(),
+        frozen.as_ref(),
+    )?;
     Ok(Some(job_key))
 }
 
@@ -628,7 +799,7 @@ pub(crate) fn process_specific_job(
                         && !job.working_log_applied
                     {
                         let error = GitAiError::EvidenceError(format!(
-                            "durable checkpoint {job_key} cannot be replayed safely because {reason}; original evidence is preserved. Stop the background service, then run `git-ai repair checkpoint-baseline --job-key {job_key}` to preview the evidence backup and FIFO reset"
+                            "durable checkpoint {job_key} cannot be replayed safely because {reason}; original evidence is preserved. For optional manual recovery of the affected evidence, stop the background service, then run `git-ai repair checkpoint-baseline --job-key {job_key}` to preview the evidence backup and FIFO reset"
                         ));
                         if let Err(mark_error) =
                             mark_blocked_global(&job, &error.to_string(), unix_now())
@@ -669,9 +840,11 @@ fn process_claimed_job(
     validate_recovery_base: bool,
 ) -> Result<(), GitAiError> {
     let _lease_heartbeat = ProcessingLeaseHeartbeat::start(&job);
-    let result =
-        crate::daemon::process_claimed_durable_checkpoint_job(&job, validate_recovery_base)
-            .map_err(|error| checkpoint_repair_guidance(&job.job_key, error));
+    let result = crate::daemon::process_claimed_durable_checkpoint_job(
+        &job,
+        validate_recovery_base || job.bypassed_predecessor,
+    )
+    .map_err(|error| checkpoint_repair_guidance(&job.job_key, error));
     if let Err(error) = &result {
         let persist_result = if matches!(error, GitAiError::EvidenceError(_)) {
             mark_blocked_global(&job, &error.to_string(), unix_now())
@@ -696,7 +869,7 @@ fn checkpoint_repair_guidance(job_key: &str, error: GitAiError) -> GitAiError {
                 && !reason.contains("git-ai repair checkpoint-baseline") =>
         {
             GitAiError::EvidenceError(format!(
-                "{reason}; original evidence is preserved. Stop the background service, then run `git-ai repair checkpoint-baseline --job-key {job_key}` for a two-step impact preview"
+                "{reason}; original evidence is preserved. For optional manual recovery of the affected evidence, stop the background service, then run `git-ai repair checkpoint-baseline --job-key {job_key}` for a two-step impact preview"
             ))
         }
         other => other,
@@ -952,7 +1125,12 @@ pub(crate) fn complete_global(
     let mut db = db
         .lock()
         .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    complete_on_connection(db.deferred_jobs_connection(), job, now)
+    let conn = db.deferred_jobs_connection();
+    let done = complete_on_connection(conn, job, now)?;
+    if done {
+        crate::metrics::commit_evidence::notify_completion(conn, &job.job_key)?;
+    }
+    Ok(done)
 }
 
 fn mark_failed_global(
@@ -979,10 +1157,93 @@ fn mark_blocked_global(
     mark_blocked_on_connection(db.deferred_jobs_connection(), job, reason, now)
 }
 
+// Report the original evidence error even if a pre depends on it indirectly:
+// an old tool call can straddle two Git bases. Temporary waits never poison a
+// baseline. Only scan queue metadata on a repo with a fault and a waiting pre.
+fn permanent_predecessor(
+    tx: &Transaction<'_>,
+    spec: &DeferredCheckpointJobSpec,
+) -> Result<Option<(String, String)>, GitAiError> {
+    let first: Option<i64> = tx.query_row(
+        "SELECT min(id) FROM deferred_checkpoint_jobs WHERE repo_identity=?1
+         AND state='pending' AND blocked_evidence=1",
+        [&spec.repo_identity],
+        |row| row.get(0),
+    )?;
+    let Some(first) = first else { return Ok(None) };
+    let ready: bool = tx.query_row(
+        &format!("SELECT {CHECKPOINT_ORDER_READY} FROM deferred_checkpoint_jobs candidate WHERE job_key=?1"),
+        [&spec.job_key], |row| row.get(0),
+    )?;
+    if ready {
+        return Ok(None);
+    }
+
+    // Repeated edits on a damaged base are the common negative case. Read its
+    // original diagnostic directly without walking the parked call identities.
+    let direct = tx.query_row(
+        "SELECT job_key, coalesce(blocked_reason,last_error,'unknown evidence failure')
+         FROM deferred_checkpoint_jobs WHERE repo_identity=?1 AND state='pending' AND blocked_evidence=1
+           AND (?2 IS NULL OR ordering_base IS NULL OR ordering_base=?2) ORDER BY id LIMIT 1",
+        params![spec.repo_identity, spec.ordering_base], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if direct.is_some() {
+        return Ok(direct);
+    }
+    let mut stmt = tx.prepare(
+        "SELECT job_key, ordering_base, integration, external_session_id, external_tool_use_id,
+                blocked_evidence, coalesce(blocked_reason, last_error, 'unknown evidence failure')
+         FROM deferred_checkpoint_jobs WHERE repo_identity=?1 AND state!='done' AND id>=?2 ORDER BY id",
+    )?;
+    let mut rows = stmt.query(params![spec.repo_identity, first])?;
+    let mut roots = Vec::new();
+    let mut blocked_bases = HashMap::new();
+    let mut blocked_calls = HashMap::new();
+    let mut unscoped_block = None;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let base: Option<String> = row.get(1)?;
+        let call: (String, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
+        let root = if row.get::<_, bool>(5)? {
+            roots.push((key.clone(), row.get::<_, String>(6)?));
+            Some(roots.len() - 1)
+        } else if base.is_none() {
+            // At least the first blocked job precedes this unscoped row.
+            Some(0)
+        } else {
+            unscoped_block
+                .or_else(|| blocked_bases.get(base.as_ref()?).copied())
+                .or_else(|| blocked_calls.get(&call).copied())
+        };
+        if key == spec.job_key {
+            return Ok(root.map(|i| roots.swap_remove(i)));
+        }
+        if let Some(root) = root {
+            blocked_calls.insert(call, root);
+            if let Some(base) = base {
+                blocked_bases.insert(base, root);
+            } else {
+                unscoped_block = Some(root);
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
 pub(crate) fn enqueue_on_connection(
     conn: &mut Connection,
     spec: &DeferredCheckpointJobSpec,
     now: u64,
+) -> Result<bool, GitAiError> {
+    enqueue_with_evidence(conn, spec, now, None)
+}
+
+fn enqueue_with_evidence(
+    conn: &mut Connection,
+    spec: &DeferredCheckpointJobSpec,
+    now: u64,
+    request: Option<&super::commit_evidence::CallSnapshot>,
 ) -> Result<bool, GitAiError> {
     let tx = conn.transaction()?;
     if spec.integration == "zcode" && matches!(spec.phase.as_str(), "pre" | "post") {
@@ -1007,9 +1268,8 @@ pub(crate) fn enqueue_on_connection(
     if spec.phase == "post" {
         // Admission may run ahead of family side effects. A pending or
         // processing pre is sufficient evidence to admit its post because the
-        // repository FIFO in claim_on_connection prevents that post from ever
-        // executing until every prior row is done. If the pre becomes evidence
-        // blocked, the post remains blocked behind it as well.
+        // claim guard always orders phases of one call, including across
+        // different bases. A blocked pre therefore also fences its post.
         let pre_scope_json: Option<Option<String>> = tx
             .query_row(
                 r#"
@@ -1054,11 +1314,11 @@ pub(crate) fn enqueue_on_connection(
             job_key, repo_identity, repository_workdir, integration,
             external_session_id, external_tool_use_id, phase,
             request_shape_sha256, request_evidence_sha256, request_json,
-            metrics_context_json, path_scope_json, observed_at_ms, state,
+            metrics_context_json, path_scope_json, observed_at_ms, state, ordering_base,
             admission_owner, attempts, next_retry_at, created_at, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-            ?13, 'pending', ?14, 0, 0, ?15, ?15
+            ?13, 'pending', ?16, ?14, 0, 0, ?15, ?15
         )
         ON CONFLICT(job_key) DO NOTHING
         "#,
@@ -1078,9 +1338,42 @@ pub(crate) fn enqueue_on_connection(
             u64_to_sqlite(spec.observed_at_ms),
             spec.admission_owner,
             u64_to_sqlite(now),
+            spec.ordering_base,
         ],
     )?;
     if inserted == 1 {
+        if spec.phase == "pre"
+            && let Some((key, reason)) = permanent_predecessor(&tx, spec)?
+        {
+            if request.is_some() {
+                // Refuse queue admission, but retain the smallest durable evidence
+                // of the gap before the host is allowed to carry on with the edit.
+                tx.execute(
+                    "DELETE FROM deferred_checkpoint_jobs WHERE job_key=?",
+                    [&spec.job_key],
+                )?;
+                super::commit_evidence::record_gap(&tx, spec)?;
+                tx.commit()?;
+            }
+            return Err(GitAiError::EvidenceError(format!(
+                "cannot record the pre-edit checkpoint: earlier checkpoint {key} blocks this baseline or a required predecessor: {reason}"
+            )));
+        }
+        if let Some(request) = request {
+            if !super::commit_evidence::verify_helper(&tx, spec, request)? {
+                tx.execute(
+                    "DELETE FROM deferred_checkpoint_jobs WHERE job_key=?",
+                    [&spec.job_key],
+                )?;
+                tx.commit()?;
+                return Err(GitAiError::EvidenceError(
+                    "helper write could not be verified against the captured file".into(),
+                ));
+            }
+            if spec.ordering_base.is_some() {
+                super::commit_evidence::record_call(&tx, spec, request, now)?;
+            }
+        }
         tx.commit()?;
         return Ok(true);
     }
@@ -1170,7 +1463,7 @@ pub(crate) fn due_recovery_requests_on_connection(
         return Ok(Vec::new());
     }
     let expired_before = now.saturating_sub(lease_secs);
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         r#"
         SELECT candidate.job_key, candidate.repo_identity,
                candidate.repository_workdir, candidate.observed_at_ms,
@@ -1182,17 +1475,11 @@ pub(crate) fn due_recovery_requests_on_connection(
               (candidate.state = 'pending' AND candidate.next_retry_at <= ?1)
               OR (candidate.state = 'processing' AND candidate.processing_started_at <= ?2)
           )
-          AND NOT EXISTS (
-              SELECT 1
-              FROM deferred_checkpoint_jobs prior
-              WHERE prior.repo_identity = candidate.repo_identity
-                AND prior.state != 'done'
-                AND prior.id < candidate.id
-          )
+          AND {CHECKPOINT_ORDER_READY}
         ORDER BY candidate.id ASC
         LIMIT ?3
-        "#,
-    )?;
+        "#
+    ))?;
     let rows = stmt.query_map(
         params![
             u64_to_sqlite(now),
@@ -1566,7 +1853,8 @@ fn claim_on_connection(
     let expired_before = now.saturating_sub(lease_secs);
     let job_key: Option<String> = tx
         .query_row(
-            r#"
+            &format!(
+                r#"
             SELECT candidate.job_key
             FROM deferred_checkpoint_jobs candidate
             WHERE (?1 IS NULL OR candidate.job_key = ?1)
@@ -1577,16 +1865,11 @@ fn claim_on_connection(
                   ))
                   OR (candidate.state = 'processing' AND candidate.processing_started_at <= ?3)
               )
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM deferred_checkpoint_jobs prior
-                  WHERE prior.repo_identity = candidate.repo_identity
-                    AND prior.state != 'done'
-                    AND prior.id < candidate.id
-              )
+              AND {CHECKPOINT_ORDER_READY}
             ORDER BY candidate.id ASC
             LIMIT 1
-            "#,
+            "#
+            ),
             params![
                 requested_job_key,
                 u64_to_sqlite(now),
@@ -1631,6 +1914,28 @@ fn claim_on_connection(
         return Ok(None);
     }
     let claimed = load_claimed_job(&tx, &job_key, &lease_token)?;
+    if claimed.bypassed_predecessor && !claimed.working_log_applied {
+        // A commit can split one tool call across two working logs. Its pre
+        // being done alone does not prove its post is independent of the gap.
+        let missing_pair: bool = tx.query_row(
+            "SELECT phase IN ('post','failed') AND NOT EXISTS (
+                SELECT 1 FROM deferred_checkpoint_jobs pre WHERE pre.repo_identity=job.repo_identity
+                  AND pre.integration=job.integration AND pre.external_session_id=job.external_session_id
+                  AND pre.external_tool_use_id=job.external_tool_use_id AND pre.phase='pre'
+                  AND pre.state='done' AND pre.working_log_applied=1 AND pre.blocked_evidence=0
+                  AND pre.ordering_base=job.ordering_base AND pre.applied_pre_worktree_key=?2
+             ) FROM deferred_checkpoint_jobs job WHERE job.job_key=?1",
+            params![job_key, sha256_hex(claimed.repository_workdir.as_bytes())], |row| row.get(0),
+        )?;
+        if missing_pair {
+            let reason = "cannot bypass older checkpoints without an applied pre in the same worktree and frozen base";
+            mark_blocked_on_connection(&tx, &claimed, reason, now)?;
+            tx.commit()?;
+            return Err(GitAiError::EvidenceError(format!(
+                "checkpoint {job_key}: {reason}"
+            )));
+        }
+    }
     tx.commit()?;
     Ok(Some(claimed))
 }
@@ -1664,14 +1969,18 @@ fn load_claimed_job(
         SELECT id, repo_identity, repository_workdir, request_json,
                metrics_context_json, observed_at_ms,
                prepared_checkpoint_json, prepared_metric_events_json,
-               working_log_applied, attempts
-        FROM deferred_checkpoint_jobs
+               working_log_applied, attempts,
+               EXISTS(SELECT 1 FROM deferred_checkpoint_jobs prior
+                      WHERE prior.repo_identity=candidate.repo_identity
+                        AND prior.state!='done' AND prior.id<candidate.id)
+        FROM deferred_checkpoint_jobs candidate
         WHERE job_key = ?1 AND state = 'processing' AND lease_token = ?2
         "#,
         params![job_key, lease_token],
         |row| {
             let attempts: i64 = row.get(9)?;
             Ok(ClaimedDeferredCheckpointJob {
+                bypassed_predecessor: row.get(10)?,
                 id: row.get(0)?,
                 job_key: job_key.to_string(),
                 lease_token: lease_token.to_string(),
@@ -1876,6 +2185,7 @@ pub(crate) fn complete_on_connection(
             lease_token = NULL,
             last_error = NULL,
             metric_ids_json = ?3,
+            applied_pre_worktree_key = CASE WHEN phase='pre' THEN ?5 END,
             repository_workdir = '',
             request_json = '',
             metrics_context_json = '',
@@ -1889,7 +2199,8 @@ pub(crate) fn complete_on_connection(
             job.job_key,
             job.lease_token,
             metric_ids_json,
-            u64_to_sqlite(now)
+            u64_to_sqlite(now),
+            sha256_hex(job.repository_workdir.as_bytes()),
         ],
     )?;
     if updated != 1 {
@@ -1930,7 +2241,7 @@ pub(crate) fn mark_failed_on_connection(
 }
 
 pub(crate) fn mark_blocked_on_connection(
-    conn: &mut Connection,
+    conn: &Connection,
     job: &ClaimedDeferredCheckpointJob,
     reason: &str,
     now: u64,
@@ -2077,7 +2388,6 @@ mod tests {
     use crate::authorship::working_log::AgentId;
     use crate::commands::checkpoint_agent::orchestrator::{BaseCommit, CheckpointFile};
     use crate::metrics::types::{MetricEventId, SparseArray};
-    use std::collections::HashMap;
 
     fn setup() -> Connection {
         let conn = crate::sqlite::open_in_memory_with_memory_limits().expect("sqlite");
@@ -2114,6 +2424,7 @@ mod tests {
     fn spec(repo: &str, call: &str, phase: &str, evidence: &str) -> DeferredCheckpointJobSpec {
         let job_key = stable_job_key(repo, "kilo-v7", "session", call, phase);
         DeferredCheckpointJobSpec {
+            ordering_base: None,
             job_key,
             repo_identity: repo.to_string(),
             repository_workdir: format!("/work/{repo}"),
@@ -2525,6 +2836,182 @@ mod tests {
     }
 
     #[test]
+    fn independent_base_runs_past_730_legacy_jobs_without_changing_their_evidence() {
+        let mut conn = setup();
+        let old_base = "a".repeat(40);
+        let first = spec("repo", "0", "pre", "old");
+        for n in 0..730 {
+            let mut old = spec("repo", &n.to_string(), "pre", "old");
+            old.request_json = serde_json::json!({
+                "trace_id": format!("{JOB_TRACE_PREFIX}{}", old.job_key),
+                "files": [{"base_commit": {"Sha": &old_base}}]
+            })
+            .to_string();
+            enqueue_on_connection(&mut conn, &old, 1).unwrap();
+        }
+        let head = claim_specific_on_connection(&mut conn, &first.job_key, 2, 60)
+            .unwrap()
+            .unwrap();
+        mark_blocked_on_connection(&conn, &head, "frozen HEAD moved", 3).unwrap();
+        let mut new = spec("repo", "fresh", "pre", "new");
+        new.ordering_base = Some("b".repeat(40));
+        assert!(enqueue_on_connection(&mut conn, &new, 4).is_err());
+        backfill_checkpoint_ordering_bases(&mut conn).unwrap();
+        backfill_checkpoint_ordering_bases(&mut conn).unwrap();
+        enqueue_on_connection(&mut conn, &new, 5).unwrap();
+        let due = due_recovery_requests_on_connection(&mut conn, 6, 60, 64, "new-daemon").unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].job_key, new.job_key);
+        let selected = claim_due_on_connection(&mut conn, 6, 60).unwrap().unwrap();
+        assert_eq!(selected.job_key, new.job_key);
+        assert!(selected.bypassed_predecessor);
+        let preserved: (i64, i64, i64) = conn.query_row(
+            "SELECT count(*), sum(blocked_evidence), sum(attempts) FROM deferred_checkpoint_jobs
+             WHERE ordering_base=?1 AND state='pending' AND working_log_applied=0
+               AND request_json!='' AND metric_ids_json='[]'", [&old_base],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).unwrap();
+        assert_eq!(preserved, (730, 1, 1));
+    }
+
+    #[test]
+    fn bypass_rejects_a_done_pre_from_a_different_base_or_worktree() {
+        for (base, worktree) in [("b", "/work/other"), ("c", "/work/repo")] {
+            let mut conn = setup();
+            complete_pre(&mut conn, "repo", "paired");
+            conn.execute(
+                "UPDATE deferred_checkpoint_jobs SET ordering_base=?1 WHERE phase='pre'",
+                ["b".repeat(40)],
+            )
+            .unwrap();
+            let mut old = spec("repo", "old", "pre", "old");
+            old.ordering_base = Some("a".repeat(40));
+            enqueue_on_connection(&mut conn, &old, 10).unwrap();
+            let first = claim_due_on_connection(&mut conn, 11, 60).unwrap().unwrap();
+            mark_blocked_on_connection(&conn, &first, "old baseline", 12).unwrap();
+            let mut post = spec("repo", "paired", "post", "post");
+            post.ordering_base = Some(base.repeat(40));
+            post.repository_workdir = worktree.into();
+            enqueue_on_connection(&mut conn, &post, 13).unwrap();
+            let err = claim_specific_on_connection(&mut conn, &post.job_key, 14, 60).unwrap_err();
+            assert!(err.to_string().contains("same worktree and frozen base"));
+            assert!(matches!(
+                status_on_connection(&mut conn, &post.job_key).unwrap(),
+                Some(DeferredCheckpointJobStatus::Blocked(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn different_bases_keep_call_dependencies_leases_and_healthy_fifo() {
+        let mut conn = setup();
+        let at = |call: &str, phase: &str, base: &str| {
+            let mut job = spec("repo", call, phase, call);
+            job.ordering_base = Some(base.repeat(40));
+            job
+        };
+        let head = at("old", "pre", "a");
+        let pre = at("paired", "pre", "a");
+        let post = at("paired", "post", "b");
+        let earlier = at("unrelated", "pre", "c");
+        let later = at("newest", "pre", "d");
+        for job in [&head, &pre, &post, &earlier, &later] {
+            enqueue_on_connection(&mut conn, job, 1).unwrap();
+        }
+        assert!(
+            claim_specific_on_connection(&mut conn, &later.job_key, 2, 60)
+                .unwrap()
+                .is_none()
+        );
+        let first = claim_due_on_connection(&mut conn, 2, 60).unwrap().unwrap();
+        mark_blocked_on_connection(&conn, &first, "unverifiable evidence", 3).unwrap();
+        assert!(
+            claim_specific_on_connection(&mut conn, &post.job_key, 4, 60)
+                .unwrap()
+                .is_none()
+        );
+        for mut new in [
+            at("same", "pre", "a"),
+            at("indirect", "pre", "b"),
+            at("unknown", "pre", "c"),
+        ] {
+            if new.external_tool_use_id == "unknown" {
+                new.ordering_base = None;
+            }
+            let err = enqueue_on_connection(&mut conn, &new, 4).unwrap_err();
+            assert!(err.to_string().contains(&head.job_key));
+            assert!(
+                status_on_connection(&mut conn, &new.job_key)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let writer = claim_specific_on_connection(&mut conn, &later.job_key, 4, 60)
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_specific_on_connection(&mut conn, &earlier.job_key, 5, 60)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            due_recovery_requests_on_connection(&mut conn, 5, 60, 64, "daemon")
+                .unwrap()
+                .is_empty()
+        );
+        enqueue_on_connection(&mut conn, &at("temporary-wait", "pre", "d"), 5).unwrap();
+        mark_failed_on_connection(&mut conn, &writer, "transient I/O", 6).unwrap();
+        assert!(
+            claim_specific_on_connection(&mut conn, &earlier.job_key, 7, 60)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn strict_admission_at_an_old_head_block_preserves_edits_and_receipts() {
+        let mut conn = setup();
+        let prior = spec("repo", "edited", "pre", "pre-edited");
+        complete_pre_with_scope(&mut conn, "repo", "edited", scope(&["src/main.rs"]));
+        let blocked = spec("repo", "older", "pre", "older");
+        enqueue_on_connection(&mut conn, &blocked, 10).unwrap();
+        let claimed = claim_specific_on_connection(&mut conn, &blocked.job_key, 11, 60)
+            .unwrap()
+            .unwrap();
+        mark_blocked_on_connection(
+            &conn,
+            &claimed,
+            "frozen base does not match current HEAD",
+            12,
+        )
+        .unwrap();
+        let next = spec("repo", "new", "pre", "new");
+        let error = enqueue_on_connection(&mut conn, &next, 13)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&blocked.job_key) && error.contains("current HEAD"));
+        assert!(
+            status_on_connection(&mut conn, &next.job_key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!enqueue_on_connection(&mut conn, &prior, 14).unwrap());
+        let post = spec("repo", "edited", "post", "post-edited");
+        assert!(enqueue_on_connection(&mut conn, &post, 15).unwrap());
+        assert_eq!(
+            status_on_connection(&mut conn, &post.job_key).unwrap(),
+            Some(DeferredCheckpointJobStatus::Pending)
+        );
+        let other = spec("other-repo", "new", "pre", "new");
+        assert!(enqueue_on_connection(&mut conn, &other, 16).unwrap());
+        assert!(
+            claim_specific_on_connection(&mut conn, &other.job_key, 17, 60)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn blocked_evidence_is_not_reclaimed_and_still_blocks_only_its_repo_fifo() {
         let mut conn = setup();
         let blocked = spec("repo-a", "call-1", "pre", "blocked");
@@ -2539,7 +3026,7 @@ mod tests {
             .unwrap();
         assert!(
             mark_blocked_on_connection(
-                &mut conn,
+                &conn,
                 &claimed,
                 "Evidence error: corrupt INITIAL; back up the repository and reset its baseline manually",
                 11,
@@ -2601,7 +3088,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let reason = "Evidence error: frozen repository path cannot be resolved; preserve evidence, back up the repository, then reset the checkpoint baseline manually";
-        assert!(mark_blocked_on_connection(&mut conn, &claimed, reason, 3).unwrap());
+        assert!(mark_blocked_on_connection(&conn, &claimed, reason, 3).unwrap());
 
         for now in [4, 10_000] {
             assert!(

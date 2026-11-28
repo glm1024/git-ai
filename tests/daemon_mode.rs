@@ -1183,10 +1183,18 @@ fn strict_checkpoint_fails_hard_when_daemon_startup_is_blocked() {
         "--strict-errors",
         "delegate-fallback-blocked.txt",
     ]);
-    assert!(
-        strict_result.is_err(),
-        "strict checkpoint callers must fail when persistence cannot be acknowledged"
-    );
+    let failure = strict_result
+        .expect_err("strict checkpoint callers must fail when persistence cannot be acknowledged");
+    let diagnostic = repo
+        .git_ai(&[
+            "checkpoint",
+            "mock_ai",
+            "--agent-hook",
+            "delegate-fallback-blocked.txt",
+        ])
+        .expect("an unavailable daemon must allow the installed process hook to return normally");
+    assert!(!failure.is_empty());
+    assert_eq!(diagnostic, failure);
 
     drop(held_lock);
 }
@@ -1207,6 +1215,19 @@ fn strict_checkpoint_returns_nonzero_for_invalid_hook_input() {
     assert!(
         error.contains("opencode preset error") && error.contains("Invalid JSON"),
         "strict checkpoint should expose the parse failure: {error}"
+    );
+    let diagnostic = repo
+        .git_ai(&[
+            "checkpoint",
+            "zcode",
+            "--agent-hook",
+            "--hook-input",
+            "{not-json}",
+        ])
+        .expect("invalid statistics input must not veto the agent tool");
+    assert!(
+        diagnostic.contains("zcode preset error") && diagnostic.contains("line 1 column"),
+        "{diagnostic}"
     );
 }
 

@@ -49,7 +49,7 @@
 
 默认用户配置 `~/.zcode/cli/config.json`，默认库 `~/.zcode/cli/db/db.sqlite`。读取配置的 `storage.sessionDbPath`；`GIT_AI_ZCODE_CONFIG_PATH` 用于 Git AI 选择完整配置路径，`GIT_AI_ZCODE_STORAGE_PATH` 可显式选择数据库。ZCode 也必须使用同一配置/数据库；`ZCODE_DATA_BASE_DIR` 不等价于这些路径。
 
-安装器注册 `PreToolUse`、`PostToolUse`、`PostToolUseFailure`，matcher 为 `Write|Edit|ApplyPatch|Bash`；另注册 SessionStart/UserPromptSubmit/Stop。独立 argv 为 `checkpoint zcode --strict-errors --hook-input stdin`，30秒超时，不设置异步运行。安装和配置保留策略详见 [ZCode安装说明](../agent-support/zcode/README.md)。
+安装器为 Write、Edit、ApplyPatch 和 Bash 注册 `PreToolUse`、`PostToolUse`、`PostToolUseFailure`，也采集 SessionStart、UserPromptSubmit 和 Stop。同步调用使用 `checkpoint zcode --agent-hook --hook-input stdin`，宿主超时为 30 秒。Git AI 把采集错误写入诊断并允许工具继续执行。[ZCode 安装说明](../agent-support/zcode/README.md)
 
 工具身份和 IDE 都按事件记录为 zcode，模型提供商单独传递；不修改全机全局 IDE。工具 Hook 的临时 transcript 不能用作 ClaudeJsonl，不复制其内容。代码事实仍受既有项目与身份门禁，Token 继续使用 reporting_profile 和日快照 outbox。
 

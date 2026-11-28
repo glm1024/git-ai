@@ -85,10 +85,8 @@ if (scenario === "sliced-input") {
     global.gc()
   }
 }
-if (scenario === "failed-pre") await assert.rejects(before(first), /exited with 23/)
-else await before(first)
-if (metadataTarget) await assert.rejects(before(second), /did not expose a file path/)
-else await before(second)
+await before(first)
+await before(second)
 if (scenario.startsWith("lifecycle")) {
   await terminal(api === "v2" ? {
     type: "session.tool.failed", data: {

@@ -66,8 +66,10 @@ async function fixture(t, childBehavior = (child) => child.emit("close", 0)) {
     child.stdin.destroy = () => { child.stdin.destroyed = true }
     child.stderr.destroy = () => { child.stderr.destroyed = true }
     child.stdin.end = (input) => {
-      calls.push(JSON.parse(input))
-      queueMicrotask(() => childBehavior(child))
+      const request = JSON.parse(input)
+      calls.push(request)
+      // Tests that deliberately stall pre/post IO still acknowledge the separate terminal receipt.
+      queueMicrotask(() => request.hook_event_name === "ToolCallClosed" ? child.emit("close", 0) : childBehavior(child))
     }
     child.kill = (signal) => { child.signals.push(signal); return true }
     child.signals = []
@@ -167,14 +169,15 @@ test("cancellation during pre checkpoint cannot resurrect a pending call", async
   await new Promise(setImmediate)
   for (const child of f.children) child.emit("close", 0)
   await after
-  assert.equal(f.calls.length, 1, "cancelled reservation must not emit a post checkpoint")
+  assert.deepEqual(f.calls.map(c => c.hook_event_name), ["PreToolUse", "ToolCallClosed"])
   await f.cleanup?.()
 })
 
 test("pending capacity preserves existing long-running calls and resumes after completion", async (t) => {
   const f = await fixture(t)
   for (let i = 0; i < 64; i++) await f.before(f.event(`call-${i}`))
-  await assert.rejects(f.before(f.event("call-64")), /capacity/i)
+  await f.before(f.event("call-64"))
+  await f.after(f.event("call-64"))
   assert.equal(f.calls.length, 64, "refuse new tracking instead of growing or evicting an active baseline")
   assert.ok(f.warnings.some((line) => /limit|capacity/i.test(line)), "capacity refusal must be visible without debug enabled")
   await f.after(f.event("call-0"))
@@ -190,7 +193,9 @@ test("shell checkpoints retain only bounded canonical command input", async (t) 
   await f.before(event)
   await f.after(event)
   assert.deepEqual(f.calls.map((x) => x.tool_input), [{ command: "echo hello" }, { command: "echo hello" }])
-  await assert.rejects(f.before({ ...event, id: "oversized", input: { command: "x".repeat(1024 * 1024 + 1) } }), /capacity/i)
+  const oversized = { ...event, id: "oversized", input: { command: "x".repeat(1024 * 1024 + 1) } }
+  await f.before(oversized)
+  await f.after(oversized)
   assert.equal(f.calls.length, 2, "oversized commands must be rejected before pre capture")
   assert.ok(f.warnings.length)
   await f.cleanup?.()
@@ -203,7 +208,7 @@ test("plugin disposal releases pending state and the event subscription", async 
   assert.equal(typeof f.cleanup, "function")
   await f.cleanup()
   await f.after(event)
-  assert.equal(f.calls.length, 1)
+  assert.deepEqual(f.calls.map(c => c.hook_event_name), ["PreToolUse", "ToolCallClosed"])
   assert.ok(f.closed() > 0)
 })
 
@@ -215,7 +220,10 @@ test("checkpoint stderr is bounded even for a large single chunk", async (t) => 
     child.stderr.emit("data", Buffer.alloc(4 * 1024 * 1024, "x"))
     child.emit("close", 23)
   })
-  await assert.rejects(f.before(f.event()), /exited with 23/)
+  await f.before(f.event())
+  await f.after(f.event())
+  assert.equal(f.calls.length, 1)
+  assert.match(f.warnings.join(""), /exited with 23/)
   assert.ok(f.warnings.join("").length < 66 * 1024, "stderr retained in the error must be bounded")
   assert.match(f.warnings.join(""), /truncat/i)
 })
@@ -223,7 +231,7 @@ test("checkpoint stderr is bounded even for a large single chunk", async (t) => 
 test("checkpoint timeout escalates to SIGKILL and clears timers on close", async (t) => {
   const f = await fixture(t, () => {})
   t.mock.timers.enable({ apis: ["setTimeout"] })
-  const pre = assert.rejects(f.before(f.event()), /timed out/)
+  const pre = f.before(f.event())
   while (f.children.length === 0) await new Promise(setImmediate)
   t.mock.timers.tick(10_000)
   assert.deepEqual(f.children[0].signals, ["SIGTERM"])
@@ -231,6 +239,9 @@ test("checkpoint timeout escalates to SIGKILL and clears timers on close", async
   assert.deepEqual(f.children[0].signals, ["SIGTERM", "SIGKILL"])
   f.children[0].emit("close", null)
   await pre
+  assert.match(f.warnings.join(""), /timed out/)
+  await f.after(f.event())
+  assert.equal(f.calls.length, 1)
   t.mock.timers.tick(10_000)
   assert.equal(f.children[0].signals.length, 2)
   await f.cleanup?.()
@@ -251,10 +262,10 @@ test("byte budget bounds accepted shell payloads without evicting an active comm
   const f = await fixture(t)
   const command = "x".repeat(600 * 1024)
   for (let i = 0; i < 20; i++) {
-    try { await f.before({ ...f.event(`large-${i}`), tool: "shell", input: { command } }) }
-    catch (error) { assert.match(error.message, /capacity/i) }
+    await f.before({ ...f.event(`large-${i}`), tool: "shell", input: { command } })
   }
   assert.ok(f.calls.length <= 13, "8 MiB total budget must bound accepted command strings")
+  assert.match(f.warnings.join(""), /capacity/i)
   await f.after({ ...f.event("large-0"), tool: "shell" })
   assert.equal(f.calls.at(-1).hook_event_name, "PostToolUse")
   assert.equal(f.calls.at(-1).tool_input.command, command)
@@ -271,7 +282,7 @@ test("cancelled pre calls keep their capacity reservation until their child exit
     await f.emit({ type: "session.tool.failed", data: { sessionID: event.sessionID, id: event.id, assistantMessageID: event.messageID } })
   }
   let extraFinished = false
-  const extra = assert.rejects(f.before(f.event("extra")), /capacity/i).then(() => { extraFinished = true })
+  const extra = f.before(f.event("extra")).then(() => { extraFinished = true })
   while (!extraFinished && f.children.length === 64) await new Promise(setImmediate)
   const childCount = f.children.length
   for (const child of f.children) child.emit("close", 0)
@@ -285,7 +296,7 @@ test("timeout settles and closes owned pipes even if an exited child's descendan
   const f = await fixture(t, (child) => child.emit("exit", 0))
   t.mock.timers.enable({ apis: ["setTimeout"] })
   let settled = false
-  const pre = assert.rejects(f.before(f.event()), /timed out/).then(() => { settled = true })
+  const pre = f.before(f.event()).then(() => { settled = true })
   while (f.children.length === 0) await new Promise(setImmediate)
   await new Promise(setImmediate)
   t.mock.timers.tick(10_250)
@@ -293,6 +304,7 @@ test("timeout settles and closes owned pipes even if an exited child's descendan
   const observed = { settled, stdin: f.children[0].stdin.destroyed, stderr: f.children[0].stderr.destroyed }
   f.children[0].emit("close", 0)
   await pre
+  assert.match(f.warnings.join(""), /timed out/)
   assert.deepEqual(observed, { settled: true, stdin: true, stderr: true })
 })
 
@@ -330,29 +342,40 @@ test("accepted long-running tools do not expire", async (t) => {
   assert.equal(f.calls.length, 2)
 })
 
-test("a duplicate pre is rejected without replacing an acknowledged baseline", async (t) => {
+test("two edits with the same identity may run but neither completion can claim their shared baseline", async (t) => {
   const f = await fixture(t)
   const event = f.event()
   await f.before(event)
-  await assert.rejects(f.before(event), /duplicate/)
+  await f.before(event)
   await f.after(event)
-  assert.deepEqual(f.calls.map((x) => x.hook_event_name), ["PreToolUse", "PostToolUse"])
+  await f.after(event)
+  assert.match(f.warnings.join(""), /duplicate/)
+  assert.deepEqual(f.calls.map((x) => x.hook_event_name), ["PreToolUse", "ToolCallClosed"])
 })
 
-test("strict checkpoint rejection blocks execution and a failed post remains retryable", async (t) => {
+test("a post failure preserves tool success and a late duplicate cannot capture subsequent edits", async (t) => {
   let attempt = 0
   const f = await fixture(t, (child) => child.emit("close", ++attempt === 2 ? 23 : 0))
   const event = f.event()
   await f.before(event)
-  await assert.rejects(f.after(event), /exited with 23/)
   await f.after(event)
-  assert.deepEqual(f.calls.map((x) => x.hook_event_name), ["PreToolUse", "PostToolUse", "PostToolUse"])
+  await f.after(event)
+  assert.match(f.warnings.join(""), /exited with 23/)
+  const next = f.event("next")
+  await f.before(next)
+  await f.after(next)
+  assert.deepEqual(f.calls.map((x) => [x.tool_use_id, x.hook_event_name]), [
+    ["call", "PreToolUse"], ["call", "PostToolUse"], ["next", "PreToolUse"], ["next", "PostToolUse"],
+  ])
 })
 
 test("tracked edits require stable identity and a visible pre-edit file scope", async (t) => {
   const f = await fixture(t)
-  await assert.rejects(f.before({ ...f.event(), id: "" }), /missing callID/)
-  await assert.rejects(f.before(f.event("no-path", { patchText: "@@ -1 +1 @@\n-old\n+new" })), /did not expose a file path/)
+  await f.before({ ...f.event(), id: "" })
+  await f.before(f.event("no-path", { patchText: "@@ -1 +1 @@\n-old\n+new" }))
+  await f.after(f.event("no-path", { path: "only-known-after.ts" }))
+  assert.match(f.warnings.join(""), /missing callID/)
+  assert.match(f.warnings.join(""), /did not expose a file path/)
   assert.equal(f.calls.length, 0)
 })
 
@@ -364,14 +387,15 @@ test("terminal saturation fails closed for unmatched recovery without forgetting
     await f.emit({ type: "session.tool.failed", data: { sessionID: event.sessionID, id: event.id, assistantMessageID: event.messageID } })
   }
   await f.after(f.event("cancel-0"))
-  await assert.rejects(f.after(f.event("cancel-65")), /recovery capacity/)
+  await f.after(f.event("cancel-65"))
+  assert.match(f.warnings.join(""), /recovery capacity/)
   const healthy = f.event("healthy")
   await f.before(healthy)
   await f.after(healthy)
   assert.equal(f.calls.filter((x) => x.hook_event_name === "PostToolUse").length, 1)
 })
 
-test("Kilo derived template retains its callable V1 entrypoint and strict checkpoint arguments", async () => {
+test("Kilo V1 can write a file when its strict checkpoint process is unavailable", async (t) => {
   let source = await readFile(new URL("./git-ai.ts", import.meta.url), "utf8")
   const anchors = [
     ['export const GitAiPlugin: Plugin.Plugin = {', 'const GitAiPlugin: Plugin.Plugin = {', 1],
@@ -399,9 +423,39 @@ test("Kilo derived template retains its callable V1 entrypoint and strict checkp
     assert.equal(typeof hooks["tool.execute.before"], "function")
     assert.equal(typeof hooks["tool.execute.after"], "function")
     assert.ok(compiled.includes('"--strict-errors"'))
+    await mkdir(join(directory, ".git"))
+    const warnings = []
+    t.mock.method(console, "error", (message) => warnings.push(message))
+    const path = join(directory, "edit.ts")
+    const input = { tool: "write", sessionID: "session", callID: "call", args: { filePath: path } }
+    await hooks["tool.execute.before"](input)
+    await writeFile(path, "edited despite missing git-ai")
+    await hooks["tool.execute.after"](input)
+    assert.equal(await readFile(path, "utf8"), "edited despite missing git-ai")
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /pre-tool checkpoint failed.*ENOENT/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test("Bash from the workspace checkpoints the referenced child repositories on both sides", async (t) => {
+  const f = await fixture(t)
+  const workspace = await mkdtemp(join(tmpdir(), "git-ai-parent-"))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  for (const name of ["ics-base", "other repo", "untouched"]) await mkdir(join(workspace, name, ".git"), { recursive: true })
+  const event = { ...f.event("workspace-shell"), tool: "bash", input: {
+    workdir: workspace, command: "cd ics-base && echo a >> example.ts && echo b >> '../other repo/x.ts'",
+  } }
+  await f.before(event)
+  await writeFile(join(workspace, "ics-base", "example.ts"), "a")
+  await writeFile(join(workspace, "other repo", "x.ts"), "b")
+  await mkdir(join(workspace, "later", ".git"), { recursive: true })
+  await f.after(event)
+  assert.deepEqual(f.calls.map(x => [x.hook_event_name, basename(x.cwd)]), [
+    ["PreToolUse", "ics-base"], ["PreToolUse", "other repo"],
+    ["PostToolUse", "ics-base"], ["PostToolUse", "other repo"],
+  ])
 })
 
 test("mixed edits keep every Git repository and exclude explicit non-Git paths", async (t) => {
@@ -427,7 +481,7 @@ for (const status of ["error", "interrupted", "cancelled"]) {
     await f.before(event)
     await f.after({ ...event, status, error: { name: "AbortError", message: "stopped" } })
     await f.after(event)
-    assert.deepEqual(f.calls.map((x) => x.hook_event_name), ["PreToolUse"])
+    assert.deepEqual(f.calls.map((x) => x.hook_event_name), ["PreToolUse", "ToolCallClosed"])
   })
 }
 

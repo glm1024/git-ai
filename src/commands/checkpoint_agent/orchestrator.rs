@@ -532,6 +532,32 @@ fn execute_event(
     strict_errors: bool,
 ) -> Result<Vec<CheckpointRequest>, GitAiError> {
     match event {
+        ParsedHookEvent::ClosedCall { cwd, session, call } => {
+            let config = crate::daemon::DaemonConfig::from_env_or_default_paths()?;
+            let response = crate::daemon::send_control_request_with_timeout(
+                &config.control_socket_path,
+                &crate::daemon::control_api::ControlRequest::CheckpointCallClosed {
+                    cwd,
+                    session,
+                    call,
+                    integration: if preset_name == "kilo" {
+                        "kilo-v7"
+                    } else {
+                        "opencode"
+                    }
+                    .into(),
+                },
+                std::time::Duration::from_secs(5),
+            )?;
+            if !response.ok {
+                return Err(GitAiError::Generic(
+                    response
+                        .error
+                        .unwrap_or_else(|| "could not close edit call".into()),
+                ));
+            }
+            Ok(vec![])
+        }
         ParsedHookEvent::PreFileEdit(e) => execute_pre_file_edit(e, strict_errors),
         ParsedHookEvent::PostFileEdit(e) => execute_post_file_edit(e, preset_name, strict_errors),
         ParsedHookEvent::PreBashCall(e) => execute_pre_bash_call(e, strict_errors),
@@ -854,6 +880,7 @@ fn execute_pre_bash_call(
     };
 
     if e.context.agent_id.tool != "zcode"
+        && !(strict_errors && matches!(e.context.agent_id.tool.as_str(), "kilo" | "opencode"))
         && config::Config::get()
             .get_feature_flags()
             .bash_checkpoints_v2
@@ -1026,6 +1053,7 @@ fn execute_post_bash_call(
     };
 
     if e.context.agent_id.tool != "zcode"
+        && !(strict_errors && matches!(e.context.agent_id.tool.as_str(), "kilo" | "opencode"))
         && config::Config::get()
             .get_feature_flags()
             .bash_checkpoints_v2
@@ -1129,6 +1157,33 @@ fn execute_post_bash_call(
     metadata
         .entry("edit_kind".to_string())
         .or_insert_with(|| "bash".to_string());
+    if checkpoint_files.files.is_empty()
+        && strict_errors
+        && matches!(
+            e.context.agent_id.tool.as_str(),
+            "kilo" | "opencode" | "zcode"
+        )
+    {
+        // A successful shell without text edits still closes its durable pre.
+        let base_commit = read_head_state_for_worktree(&repo_work_dir)
+            .and_then(|state| state.head)
+            .map_or(BaseCommit::Initial, BaseCommit::Sha);
+        metadata.insert("bash_empty_post".into(), "true".into());
+        return Ok(vec![CheckpointRequest {
+            trace_id: e.context.trace_id,
+            checkpoint_kind: CheckpointKind::AiAgent,
+            agent_id: Some(e.context.agent_id),
+            files: vec![CheckpointFile {
+                path: repo_work_dir.clone(),
+                content: None,
+                repo_work_dir,
+                base_commit,
+            }],
+            path_role: PreparedPathRole::Edited,
+            stream_source: e.stream_source,
+            metadata,
+        }]);
+    }
     let requests = split_files_into_requests(
         checkpoint_files.files,
         e.context.trace_id,

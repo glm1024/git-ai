@@ -462,6 +462,25 @@ pub fn notes_add_batch_direct(
     notes_add_batch(repo, entries)
 }
 
+/// Both the commit actor and late tool callbacks publish to this single Git
+/// ref. Read its tip only after winning the lock, including across worktrees.
+fn lock_notes_for_publication(repo: &Repository) -> Result<crate::utils::LockFile, GitAiError> {
+    use std::time::{Duration, Instant};
+    let path = repo.common_dir().join("git-ai-notes-write.lock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(lock) = crate::utils::LockFile::try_acquire_result(&path)? {
+            return Ok(lock);
+        }
+        if Instant::now() >= deadline {
+            return Err(GitAiError::Generic(
+                "timed out waiting to publish Git AI notes in this repository".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 pub(in crate::git) fn notes_add_batch(
     repo: &Repository,
     entries: &[(String, String)],
@@ -470,6 +489,7 @@ pub(in crate::git) fn notes_add_batch(
         return Ok(());
     }
 
+    let publication_lock = lock_notes_for_publication(repo)?;
     let mut args = repo.global_args_for_exec();
     args.push("rev-parse".to_string());
     args.push("--verify".to_string());
@@ -519,6 +539,8 @@ pub(in crate::git) fn notes_add_batch(
         }
         writer.write_all(b"\n")
     })?;
+    drop(publication_lock);
+
     crate::authorship::git_ai_hooks::post_notes_updated_refs(
         repo,
         deduped_entries
@@ -541,6 +563,7 @@ pub(in crate::git) fn notes_add_blob_batch(
         return Ok(());
     }
 
+    let publication_lock = lock_notes_for_publication(repo)?;
     let mut args = repo.global_args_for_exec();
     args.push("rev-parse".to_string());
     args.push("--verify".to_string());
@@ -581,6 +604,7 @@ pub(in crate::git) fn notes_add_blob_batch(
         }
         writer.write_all(b"\n")
     })?;
+    drop(publication_lock);
 
     let has_post_notes_updated_hooks = crate::config::Config::get()
         .git_ai_hook_commands("post_notes_updated")

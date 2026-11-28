@@ -124,7 +124,8 @@ impl KiloInstaller {
     }
 
     /// Generate a Kilo plugin from the upstream-compatible OpenCode adapter.
-    fn generate_plugin_content(binary_path: &Path) -> Result<String, GitAiError> {
+    /// Render the same standalone V1 hook used by the installer.
+    pub fn generate_plugin_content(binary_path: &Path) -> Result<String, GitAiError> {
         let mut content = OPENCODE_PLUGIN_CONTENT.to_string();
         content = Self::replace_required(
             content,
@@ -427,8 +428,7 @@ mod tests {
         assert!(!content.contains("__GIT_AI_BINARY_PATH__"));
         assert!(content.contains("windowsHide: true"));
         assert!(content.contains("name === \"bash_tool\""));
-        assert!(content.contains("failClosedHook"));
-        assert!(!content.contains("swallowHookErrors"));
+        assert!(content.contains("pre-tool checkpoint failed"));
     }
 
     #[test]
@@ -493,7 +493,7 @@ mod tests {
     #[test]
     fn test_kilo_plugin_does_not_fallback_from_non_git_bash_cwd() {
         let content = KiloInstaller::generate_plugin_content(&params().binary_path).unwrap();
-        assert!(content.contains(": await findGitRepo(toolCwd)"));
+        assert!(content.contains("const own = await findGitRepo(cwd)"));
         assert!(!content.contains("findGitRepoOnce(defaultCwd)"));
         assert!(!content.contains("findGitRepoOnce(process.cwd())"));
     }

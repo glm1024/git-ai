@@ -1031,6 +1031,7 @@ pub struct DaemonWatermarks {
 
 fn query_daemon_watermarks(repo_working_dir: &str) -> Option<DaemonWatermarks> {
     let socket = effective_daemon_socket()?;
+    #[cfg(not(windows))]
     if !socket.exists() {
         return None;
     }
@@ -1071,16 +1072,19 @@ fn query_daemon_watermarks(repo_working_dir: &str) -> Option<DaemonWatermarks> {
 /// Returns `None` if the daemon is not running, the session is not found,
 /// or any communication error occurs.
 fn query_daemon_bash_snapshot(
+    repo: &Path,
     session_id: &str,
     tool_use_id: &str,
     expected_started_at_ns: Option<u128>,
     expected_start_trace_id: Option<&str>,
 ) -> Option<StatSnapshot> {
     let socket = effective_daemon_socket()?;
+    #[cfg(not(windows))]
     if !socket.exists() {
         return None;
     }
     let request = ControlRequest::BashSnapshotQuery {
+        repo_work_dir: Some(repo.to_string_lossy().into_owned()),
         session_id: session_id.to_string(),
         tool_use_id: tool_use_id.to_string(),
         expected_started_at_ns,
@@ -1237,6 +1241,7 @@ pub fn signal_daemon_bash_hook_attempt(
             "no daemon socket available for BashHookAttempt {phase:?}"
         ))
     })?;
+    #[cfg(not(windows))]
     if !socket.exists() {
         return Err(GitAiError::Generic(format!(
             "daemon socket does not exist for BashHookAttempt {phase:?}: {}",
@@ -1414,7 +1419,12 @@ pub fn handle_bash_pre_tool_use_with_context_and_cwd(
         .filter_map(|(rel, stat)| {
             let mtime_ns = stat.mtime.map(system_time_to_nanos).unwrap_or(0);
             let posix_key = normalize_to_posix(&rel.to_string_lossy());
-            (!is_wm_covered(
+            // A durable edit may outlive HEAD. Its before image must include
+            // already-dirty text even when an earlier checkpoint saw the same mtime.
+            (matches!(
+                context.agent_id.tool.as_str(),
+                "kilo" | "opencode" | "zcode"
+            ) || !is_wm_covered(
                 mtime_ns,
                 snap.effective_worktree_wm,
                 &snap.per_file_wm,
@@ -1533,6 +1543,7 @@ pub fn handle_bash_post_tool_use_with_cwd(
     }
 
     let pre_snapshot = query_daemon_bash_snapshot(
+        repo_root,
         context.session_id,
         context.tool_use_id,
         context

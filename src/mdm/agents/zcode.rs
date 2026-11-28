@@ -19,7 +19,7 @@ const EVENTS: [&str; 6] = [
 const CHECKPOINT_ARGS: [&str; 5] = [
     "checkpoint",
     "zcode",
-    "--strict-errors",
+    "--agent-hook",
     "--hook-input",
     "stdin",
 ];
@@ -477,7 +477,7 @@ mod tests {
                 json!([
                     "checkpoint",
                     "zcode",
-                    "--strict-errors",
+                    "--agent-hook",
                     "--hook-input",
                     "stdin"
                 ])

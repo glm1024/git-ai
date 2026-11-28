@@ -21,6 +21,8 @@ struct OpenCodeHookInput {
     #[serde(default)]
     git_ai_file_paths: Option<Vec<String>>,
     #[serde(default)]
+    git_ai_helper: Option<super::HelperProof>,
+    #[serde(default)]
     tool_name: Option<String>,
     #[serde(default, alias = "toolUseId")]
     tool_use_id: Option<String>,
@@ -239,6 +241,19 @@ impl AgentPreset for OpenCodePreset {
         let hook_input: OpenCodeHookInput = serde_json::from_str(hook_input)
             .map_err(|e| GitAiError::PresetError(format!("Invalid JSON in hook_input: {}", e)))?;
 
+        if hook_input.hook_event_name == "ToolCallClosed" {
+            let call = hook_input
+                .tool_use_id
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    GitAiError::PresetError("closed call needs a tool invocation identity".into())
+                })?;
+            return Ok(vec![ParsedHookEvent::ClosedCall {
+                cwd: hook_input.cwd,
+                session: hook_input.session_id,
+                call,
+            }]);
+        }
         let tool_class = hook_input
             .tool_name
             .as_deref()
@@ -247,7 +262,7 @@ impl AgentPreset for OpenCodePreset {
         if tool_class == ToolClass::Skip {
             return Ok(vec![]);
         }
-        let is_bash = tool_class == ToolClass::Bash;
+        let is_bash = tool_class == ToolClass::Bash && hook_input.git_ai_helper.is_none();
 
         let is_pre = hook_input.hook_event_name == "PreToolUse";
 
@@ -257,6 +272,7 @@ impl AgentPreset for OpenCodePreset {
             cwd,
             tool_input,
             git_ai_file_paths,
+            git_ai_helper,
             tool_name: _,
             tool_use_id,
         } = hook_input;
@@ -304,6 +320,9 @@ impl AgentPreset for OpenCodePreset {
             .flatten()
         });
 
+        if let Some(proof) = git_ai_helper {
+            proof.attach(&mut metadata);
+        }
         let context = PresetContext {
             agent_id: AgentId {
                 tool: "opencode".to_string(),

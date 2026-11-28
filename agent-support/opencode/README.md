@@ -30,7 +30,7 @@ The plugin intercepts file editing operations (`edit`, `write`, `patch`, `multie
    - Session/conversation ID
    - List of edited file paths
 
-If `git-ai` cannot be launched or the file is not in a git repository, the plugin gracefully skips checkpoint creation without breaking OpenCode functionality. Set `GIT_AI_OPENCODE_DEBUG=1` or `GIT_AI_DEBUG=1` before launching OpenCode to log skipped checkpoint details.
+Files outside Git are skipped. If a checkpoint fails or times out, the plugin logs the reason and lets OpenCode continue. A failed pre-edit capture skips attribution for that call. The next tool call attempts capture again. Set `GIT_AI_OPENCODE_DEBUG=1` or `GIT_AI_DEBUG=1` for additional diagnostics.
 
 ## Development
 

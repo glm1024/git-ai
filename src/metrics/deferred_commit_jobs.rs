@@ -79,7 +79,7 @@ const MAX_COMMIT_BUNDLE_HUNKS_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COMMIT_BUNDLE_EVENT_JSON_BYTES: usize = 64 * 1024 * 1024;
 const DONE_JOB_COMPACTION_BATCH_SIZE: usize = 100;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum DeferredCommitMetricKind {
     SingleParent,
     MergeNovel,
@@ -104,7 +104,7 @@ impl DeferredCommitMetricKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DeferredCommitMetricJobSpec {
     pub kind: DeferredCommitMetricKind,
     pub repo_identity: String,
@@ -215,7 +215,13 @@ pub(crate) fn count_outstanding() -> Result<usize, GitAiError> {
     let mut db = db
         .lock()
         .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    count_outstanding_on_connection(db.deferred_jobs_connection())
+    let conn = db.deferred_jobs_connection();
+    let pending_evidence = conn.query_row(
+        "SELECT count(*) FROM pending_edit_commits WHERE state IN ('waiting','working','missing')",
+        [],
+        |row| row.get::<_, usize>(0),
+    )?;
+    Ok(pending_evidence.saturating_add(count_outstanding_on_connection(conn)?))
 }
 
 pub(crate) fn process_periodic_jobs() -> DeferredCommitMetricProcessSummary {
@@ -247,6 +253,7 @@ fn compact_done_jobs_global() {
 }
 
 fn process_due_jobs(limit: usize) -> DeferredCommitMetricProcessSummary {
+    crate::metrics::commit_evidence::process_ready(limit);
     let mut summary = DeferredCommitMetricProcessSummary::default();
 
     for _ in 0..limit {
@@ -1048,7 +1055,7 @@ fn retry_backoff_seconds(attempts: u32) -> u64 {
 }
 
 pub(crate) fn enqueue_on_connection(
-    conn: &mut Connection,
+    conn: &Connection,
     spec: &DeferredCommitMetricJobSpec,
     now: u64,
 ) -> Result<bool, GitAiError> {
@@ -1795,8 +1802,8 @@ mod tests {
         let mut conn = test_connection(&temp.path().join("metrics.db"));
         let job = spec(DeferredCommitMetricKind::SingleParent);
 
-        assert!(enqueue_on_connection(&mut conn, &job, 10).unwrap());
-        assert!(!enqueue_on_connection(&mut conn, &job, 11).unwrap());
+        assert!(enqueue_on_connection(&conn, &job, 10).unwrap());
+        assert!(!enqueue_on_connection(&conn, &job, 11).unwrap());
         assert_eq!(count_outstanding_on_connection(&mut conn).unwrap(), 1);
 
         let claimed = claim_due_on_connection(&mut conn, 12, 60).unwrap().unwrap();
@@ -1808,7 +1815,7 @@ mod tests {
             complete_on_connection(&mut conn, &claimed, &[committed_event_json(&claimed)], 13)
                 .unwrap()
         );
-        assert!(!enqueue_on_connection(&mut conn, &job, 14).unwrap());
+        assert!(!enqueue_on_connection(&conn, &job, 14).unwrap());
         assert_eq!(count_outstanding_on_connection(&mut conn).unwrap(), 0);
         let metrics: i64 = conn
             .query_row("SELECT COUNT(*) FROM metrics", [], |row| row.get(0))
@@ -1822,7 +1829,7 @@ mod tests {
         let path = temp.path().join("metrics.db");
         {
             let mut conn = test_connection(&path);
-            enqueue_on_connection(&mut conn, &spec(DeferredCommitMetricKind::SingleParent), 10)
+            enqueue_on_connection(&conn, &spec(DeferredCommitMetricKind::SingleParent), 10)
                 .unwrap();
             let first = claim_due_on_connection(&mut conn, 20, 60).unwrap().unwrap();
             assert_eq!(first.attempts, 1);
@@ -1850,8 +1857,7 @@ mod tests {
     fn failed_computation_uses_persisted_exponential_backoff() {
         let temp = tempfile::tempdir().unwrap();
         let mut conn = test_connection(&temp.path().join("metrics.db"));
-        enqueue_on_connection(&mut conn, &spec(DeferredCommitMetricKind::SingleParent), 10)
-            .unwrap();
+        enqueue_on_connection(&conn, &spec(DeferredCommitMetricKind::SingleParent), 10).unwrap();
 
         let first = claim_due_on_connection(&mut conn, 20, 60).unwrap().unwrap();
         assert!(mark_failed_on_connection(&mut conn, &first, "boom", 20).unwrap());
@@ -1879,8 +1885,7 @@ mod tests {
     fn prevalidated_completion_keeps_headers_and_still_checks_current_lease() {
         let temp = tempfile::tempdir().unwrap();
         let mut conn = test_connection(&temp.path().join("metrics.db"));
-        enqueue_on_connection(&mut conn, &spec(DeferredCommitMetricKind::SingleParent), 10)
-            .unwrap();
+        enqueue_on_connection(&conn, &spec(DeferredCommitMetricKind::SingleParent), 10).unwrap();
         let stale = claim_due_on_connection(&mut conn, 20, 10).unwrap().unwrap();
         let raw = vec![committed_event_json(&stale)];
         let validated = validate_event_bundle(&stale, &raw).unwrap();
@@ -1905,8 +1910,7 @@ mod tests {
     fn stale_lease_cannot_insert_duplicate_event() {
         let temp = tempfile::tempdir().unwrap();
         let mut conn = test_connection(&temp.path().join("metrics.db"));
-        enqueue_on_connection(&mut conn, &spec(DeferredCommitMetricKind::SingleParent), 10)
-            .unwrap();
+        enqueue_on_connection(&conn, &spec(DeferredCommitMetricKind::SingleParent), 10).unwrap();
         let stale = claim_due_on_connection(&mut conn, 20, 10).unwrap().unwrap();
         let current = claim_due_on_connection(&mut conn, 30, 10).unwrap().unwrap();
 
@@ -1928,8 +1932,7 @@ mod tests {
     fn more_than_one_thousand_hunks_are_stably_chunked_below_upload_limit() {
         let temp = tempfile::tempdir().unwrap();
         let mut conn = test_connection(&temp.path().join("metrics.db"));
-        enqueue_on_connection(&mut conn, &spec(DeferredCommitMetricKind::SingleParent), 10)
-            .unwrap();
+        enqueue_on_connection(&conn, &spec(DeferredCommitMetricKind::SingleParent), 10).unwrap();
         let claimed = claim_due_on_connection(&mut conn, 20, 60).unwrap().unwrap();
 
         let events = bundle_events_for_job(&claimed, 1001);
@@ -1983,7 +1986,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut conn = test_connection(&temp.path().join("metrics.db"));
         let job = spec(DeferredCommitMetricKind::SingleParent);
-        enqueue_on_connection(&mut conn, &job, 10).unwrap();
+        enqueue_on_connection(&conn, &job, 10).unwrap();
         let claimed = claim_due_on_connection(&mut conn, 20, 60).unwrap().unwrap();
         assert!(
             complete_on_connection(&mut conn, &claimed, &[committed_event_json(&claimed)], 21)
@@ -2066,12 +2069,12 @@ mod tests {
             (&"".to_string(), &"".to_string())
         );
         assert!(
-            !enqueue_on_connection(&mut conn, &job, 22).unwrap(),
+            !enqueue_on_connection(&conn, &job, 22).unwrap(),
             "the compact tombstone must still deduplicate the same commit job"
         );
 
         let historical = spec(DeferredCommitMetricKind::MergeNovel);
-        enqueue_on_connection(&mut conn, &historical, 30).unwrap();
+        enqueue_on_connection(&conn, &historical, 30).unwrap();
         conn.execute(
             "UPDATE deferred_commit_metric_jobs SET state = 'done', completed_at = 31 WHERE job_key = ?1",
             params![historical.job_key()],
@@ -2145,8 +2148,7 @@ mod tests {
     fn incomplete_bundle_is_not_exposed_to_upload() {
         let temp = tempfile::tempdir().unwrap();
         let mut conn = test_connection(&temp.path().join("metrics.db"));
-        enqueue_on_connection(&mut conn, &spec(DeferredCommitMetricKind::SingleParent), 10)
-            .unwrap();
+        enqueue_on_connection(&conn, &spec(DeferredCommitMetricKind::SingleParent), 10).unwrap();
         let claimed = claim_due_on_connection(&mut conn, 20, 60).unwrap().unwrap();
         let events = bundle_events_for_job(&claimed, 1001);
         let only_first = vec![serde_json::to_string(&events[0]).unwrap()];
@@ -2303,8 +2305,7 @@ mod tests {
     fn single_oversized_hunk_keeps_job_deferred_with_diagnostic_error() {
         let temp = tempfile::tempdir().unwrap();
         let mut conn = test_connection(&temp.path().join("metrics.db"));
-        enqueue_on_connection(&mut conn, &spec(DeferredCommitMetricKind::SingleParent), 10)
-            .unwrap();
+        enqueue_on_connection(&conn, &spec(DeferredCommitMetricKind::SingleParent), 10).unwrap();
         let claimed = claim_due_on_connection(&mut conn, 20, 60).unwrap().unwrap();
         let mut hunk = json_hunk(&claimed.commit_sha, 0);
         hunk.file_path = "x".repeat(crate::metrics::db::MAX_METRICS_UPLOAD_BODY_BYTES);

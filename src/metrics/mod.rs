@@ -6,6 +6,7 @@
 //! All public types are re-exported for external use (e.g., ingestion server).
 
 pub mod attrs;
+pub(crate) mod commit_evidence;
 pub mod db;
 pub(crate) mod deferred_checkpoint_jobs;
 pub(crate) mod deferred_commit_jobs;

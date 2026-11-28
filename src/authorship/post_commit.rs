@@ -121,23 +121,28 @@ pub(crate) fn post_commit_from_working_log_with_recovery_timestamps(
 pub const UNTRACED_FIXUP_COMMIT_SOURCE: &str = "untraced_fixup";
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PostCommitOptions {
+pub(crate) struct PostCommitOptions<'a> {
     pub supress_output: bool,
     pub compute_stats: bool,
     pub recover_attribution: bool,
     /// Recorded on the `Committed` metric as `commit_source`; `None` (null) for
     /// commits attributed on the normal traced path.
     pub commit_source: Option<&'static str>,
+    pub observed_branch: Option<&'a str>,
 }
 
-impl PostCommitOptions {
+impl<'a> PostCommitOptions<'a> {
     /// The daemon's post-commit pass: quiet, with stats and attribution recovery.
-    pub(crate) fn with_recovery(commit_source: Option<&'static str>) -> Self {
+    pub(crate) fn with_recovery(
+        commit_source: Option<&'static str>,
+        observed_branch: Option<&'a str>,
+    ) -> Self {
         Self {
             supress_output: true,
             compute_stats: true,
             recover_attribution: true,
             commit_source,
+            observed_branch,
         }
     }
 }
@@ -176,6 +181,7 @@ where
             compute_stats: true,
             recover_attribution: true,
             commit_source: None,
+            observed_branch: None,
         },
         transform,
     )
@@ -475,18 +481,45 @@ where
         .serialize_to_string()
         .map_err(|_| GitAiError::Generic("Failed to serialize authorship log".to_string()))?;
 
-    write_note(repo, &commit_sha, &authorship_note_str)?;
+    let held = match &commit_metric_context {
+        Some((parent, merge)) => crate::metrics::commit_evidence::hold_if_needed(
+            repo,
+            crate::metrics::commit_evidence::ObservedCommit {
+                base: &parent_sha,
+                sha: &commit_sha,
+                parent,
+                author: &human_author,
+                branch: options.observed_branch,
+                seed_note: &authorship_note_str,
+                replaced: None,
+                source: options.commit_source,
+                first_ts: parent_working_log.first().map(|c| c.timestamp),
+                merge: *merge,
+            },
+        )?,
+        None => false,
+    };
+    if !held {
+        write_note(repo, &commit_sha, &authorship_note_str)?;
+    }
 
     // Compute stats once (needed for both metrics and terminal output), unless preflight
     // estimate predicts this would be too expensive for the commit hook path.
     let mut stats: Option<crate::authorship::stats::CommitStats> = None;
     let mut skip_reason = None;
 
-    if options.compute_stats {
+    if options.compute_stats && !held {
         let (metric_parent_sha, is_merge_commit) = commit_metric_context
             .as_ref()
             .expect("metric commit context is resolved when stats are enabled");
         let stats_diff_base = single_commit_diff_base(metric_parent_sha, &commit_sha);
+        let attrs = commit_metric_attrs(
+            repo,
+            &commit_sha,
+            metric_parent_sha,
+            &human_author,
+            options.observed_branch,
+        );
         let parent_authorship_note = if *is_merge_commit {
             String::new()
         } else {
@@ -524,6 +557,7 @@ where
                 &commit_sha,
                 metric_parent_sha,
                 &human_author,
+                &attrs,
                 &authorship_note_str,
                 &parent_authorship_note,
                 &parent_working_log,
@@ -536,7 +570,7 @@ where
                 &stats_diff_base,
                 &commit_sha,
                 metric_parent_sha,
-                &human_author,
+                &attrs,
                 &authorship_note_str,
                 &parent_authorship_note,
                 &parent_working_log,
@@ -551,6 +585,7 @@ where
                         &commit_sha,
                         metric_parent_sha,
                         &human_author,
+                        &attrs,
                         &authorship_note_str,
                         &parent_authorship_note,
                         &parent_working_log,
@@ -575,6 +610,7 @@ where
                         &commit_sha,
                         metric_parent_sha,
                         &human_author,
+                        &attrs,
                         &authorship_note_str,
                         &parent_authorship_note,
                         &parent_working_log,
@@ -755,6 +791,7 @@ pub fn post_commit_amend(
 }
 
 pub(crate) struct PostCommitAmendResult {
+    pub held: bool,
     pub commit_sha: String,
     pub authorship_log: AuthorshipLog,
     pub authorship_note: String,
@@ -776,6 +813,7 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps(
         human_author,
         recovery_file_timestamps,
         before_external_recovery,
+        None,
     )
     .map(|result| (result.commit_sha, result.authorship_log))
 }
@@ -787,6 +825,7 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
     human_author: String,
     recovery_file_timestamps: Option<&FileTimestampsByPath>,
     before_external_recovery: Option<&dyn Fn(&UnknownLinesByFile)>,
+    branch: Option<&str>,
 ) -> Result<PostCommitAmendResult, GitAiError> {
     let repo_storage = &repo.storage;
     let working_log = repo_storage.working_log_for_base_commit(original_commit)?;
@@ -982,7 +1021,24 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
     let authorship_note_str = authorship_log
         .serialize_to_string()
         .map_err(|_| GitAiError::Generic("Failed to serialize authorship log".to_string()))?;
-    write_note(repo, amended_commit, &authorship_note_str)?;
+    let held = crate::metrics::commit_evidence::hold_if_needed(
+        repo,
+        crate::metrics::commit_evidence::ObservedCommit {
+            base: original_commit,
+            sha: amended_commit,
+            parent: &parent_sha,
+            author: &human_author,
+            branch,
+            seed_note: &authorship_note_str,
+            replaced: Some(original_commit),
+            source: None,
+            first_ts: None,
+            merge: false,
+        },
+    )?;
+    if !held {
+        write_note(repo, amended_commit, &authorship_note_str)?;
+    }
 
     // Write INITIAL file for uncommitted attributions
     if !initial_attributions.files.is_empty() {
@@ -1000,6 +1056,7 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
     repo_storage.delete_working_log_for_base_commit(original_commit)?;
 
     Ok(PostCommitAmendResult {
+        held,
         commit_sha: amended_commit.to_string(),
         authorship_log,
         authorship_note: authorship_note_str,
@@ -1240,6 +1297,7 @@ pub(crate) fn commit_metric_attrs(
     commit_sha: &str,
     parent_sha: &str,
     human_author: &str,
+    observed_branch: Option<&str>,
 ) -> crate::metrics::EventAttributes {
     let mut attrs = crate::metrics::EventAttributes::with_version(env!("GIT_AI_RELEASE_VERSION"))
         .author(human_author)
@@ -1258,10 +1316,8 @@ pub(crate) fn commit_metric_attrs(
         attrs = attrs.repo_url(normalized);
     }
 
-    if let Ok(head_ref) = repo.head()
-        && let Ok(short_branch) = head_ref.shorthand()
-    {
-        attrs = attrs.branch(short_branch);
+    if let Some(branch) = observed_branch {
+        attrs = attrs.branch(branch);
     }
 
     attrs.custom_attributes_map(Config::fresh().metrics_custom_attributes())
@@ -1308,7 +1364,7 @@ fn compute_and_record_immediate_commit_metric(
     stats_diff_base: &str,
     commit_sha: &str,
     parent_sha: &str,
-    human_author: &str,
+    attrs: &crate::metrics::EventAttributes,
     authorship_note: &str,
     parent_authorship_note: &str,
     checkpoints: &[Checkpoint],
@@ -1354,10 +1410,7 @@ fn compute_and_record_immediate_commit_metric(
     let outcome = record_commit_metrics(
         repo,
         commit_sha,
-        // Store the recorded parent as `base_commit_sha`, not the
-        // `<commit>^` diff rev-expression used for diff spawns.
-        parent_sha,
-        human_author,
+        attrs,
         authorship_note,
         &computed,
         checkpoints,
@@ -1371,8 +1424,7 @@ fn compute_and_record_immediate_commit_metric(
 fn record_commit_metrics(
     repo: &Repository,
     commit_sha: &str,
-    parent_sha: &str,
-    human_author: &str,
+    attrs: &crate::metrics::EventAttributes,
     authorship_note: &str,
     stats: &crate::authorship::stats::CommitStats,
     checkpoints: &[Checkpoint],
@@ -1393,16 +1445,15 @@ fn record_commit_metrics(
         return Ok(ImmediateCommitMetricOutcome::NotApplicable);
     };
 
-    let attrs = commit_metric_attrs(repo, commit_sha, parent_sha, human_author);
     let hunk_count = serde_json::from_str::<Vec<serde_json::Value>>(hunks_json)?.len();
     let event =
-        crate::metrics::MetricEvent::new(&values, crate::metrics::PosEncoded::to_sparse(&attrs));
+        crate::metrics::MetricEvent::new(&values, crate::metrics::PosEncoded::to_sparse(attrs));
     let event_bytes = serde_json::to_vec(&crate::metrics::MetricsBatch::new(vec![event]))?.len();
     if !legacy_committed_event_fits_limits(hunk_count, event_bytes) {
         return Ok(ImmediateCommitMetricOutcome::RequiresDeferred);
     }
 
-    record(values, attrs)?;
+    record(values, attrs.clone())?;
     Ok(ImmediateCommitMetricOutcome::Recorded)
 }
 
@@ -1411,7 +1462,7 @@ fn legacy_committed_event_fits_limits(hunk_count: usize, serialized_batch_bytes:
         && serialized_batch_bytes < crate::metrics::db::MAX_METRICS_UPLOAD_BODY_BYTES
 }
 
-fn snapshot_parent_authorship_note(
+pub(crate) fn snapshot_parent_authorship_note(
     repo: &Repository,
     commit_sha: &str,
     parent_sha: &str,
@@ -1507,13 +1558,13 @@ fn enqueue_deferred_commit_metric_job(
     commit_sha: &str,
     parent_sha: &str,
     human_author: &str,
+    attrs: &crate::metrics::EventAttributes,
     authorship_note: &str,
     parent_authorship_note: &str,
     checkpoints: &[Checkpoint],
     ignore_patterns: &[String],
     commit_source: Option<&str>,
 ) -> Result<(), GitAiError> {
-    let attrs = commit_metric_attrs(repo, commit_sha, parent_sha, human_author);
     let parent_authorship_note =
         if kind == crate::metrics::deferred_commit_jobs::DeferredCommitMetricKind::SingleParent {
             parent_authorship_note
@@ -1529,7 +1580,7 @@ fn enqueue_deferred_commit_metric_job(
         authorship_note,
         parent_authorship_note,
         checkpoints.first().map(|checkpoint| checkpoint.timestamp),
-        &attrs,
+        attrs,
         ignore_patterns,
         commit_source,
     )?;

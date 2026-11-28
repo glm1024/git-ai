@@ -139,28 +139,6 @@ impl ZCodeFixture {
         self.hook(repo, "PostToolUse", Some(call), Some(file));
     }
 
-    fn send_receipt_only(&self, repo: &TestRepo, input: Value) {
-        let output = repo
-            .git_ai_command_without_pre_sync_for_test(
-                &[
-                    "checkpoint",
-                    "zcode",
-                    "--strict-errors",
-                    "--hook-input",
-                    &input.to_string(),
-                ],
-                &[("GIT_AI_ZCODE_STORAGE_PATH", self.path.to_str().unwrap())],
-            )
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        repo.sync_daemon();
-    }
-
     fn submit_input(&self, repo: &TestRepo, input: Value) -> Result<String, String> {
         repo.git_ai_with_env(
             &[
@@ -264,44 +242,44 @@ fn test_zcode_e2e_failed_partial_write_and_unpaired_post_remain_unknown() {
         Some("failed-call"),
         Some(&file),
     );
-    // The CLI acknowledges receipt before asynchronous admission. Send these
-    // deliberately rejected requests without registering TestRepo completion
-    // expectations: no checkpoint will be executed for either receipt.
-    let send_rejected_post = |call: &str| {
+    let send_rejected_post = |call: &str, expected: &str| {
         let input = json!({"hook_event_name":"PostToolUse", "sessionId":"zcode-session",
             "cwd":repo.canonical_path(), "traceId":"trace", "turnId":"turn",
-            "toolCallId":call, "toolName":"Edit", "toolInput":{"file_path":file}})
-        .to_string();
-        let output = repo
+            "toolCallId":call, "toolName":"Edit", "toolInput":{"file_path":file}});
+        let error = source
+            .submit_input(&repo, input.clone())
+            .expect_err("strict post must surface its rejection");
+        assert!(error.contains(expected), "{error}");
+        let hook = repo
             .git_ai_command_without_pre_sync_for_test(
                 &[
                     "checkpoint",
                     "zcode",
-                    "--strict-errors",
+                    "--agent-hook",
                     "--hook-input",
-                    &input,
+                    &input.to_string(),
                 ],
                 &[("GIT_AI_ZCODE_STORAGE_PATH", source.path.to_str().unwrap())],
             )
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
-            "CLI receipt failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            hook.status.success(),
+            "statistics must not reject the host tool"
         );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("checkpoint_requests=1"));
+        let diagnostic = String::from_utf8_lossy(&hook.stderr);
+        assert!(
+            diagnostic.contains(expected),
+            "expected the daemon's application error: {diagnostic}"
+        );
     };
-    send_rejected_post("failed-call");
+    send_rejected_post("failed-call", "non-success terminal checkpoint");
     fs::write(
         &file,
         "// original\n// partial failed write\n// post without pre\n",
     )
     .unwrap();
-    send_rejected_post("unpaired-call");
-    // Family sync waits through received checkpoint admissions, including the
-    // rejected receipts, before the durable queue is inspected.
-    repo.sync_daemon();
+    send_rejected_post("unpaired-call", "no admitted pre checkpoint");
     let conn = git_ai::sqlite::open_with_memory_limits(&metrics_path).unwrap();
     let mut stmt = conn
         .prepare(
@@ -330,7 +308,7 @@ fn test_zcode_e2e_failed_partial_write_and_unpaired_post_remain_unknown() {
     assert!(
         !jobs.iter().any(|(call, phase, _)| phase == "post"
             && matches!(call.as_str(), "failed-call" | "unpaired-call")),
-        "neither rejected success receipt may admit an AI post: {jobs:?}"
+        "neither rejected call may admit an AI post: {jobs:?}"
     );
     repo.stage_all_and_commit("Keep uncertain file changes unknown")
         .unwrap();
@@ -454,6 +432,7 @@ fn assert_bash_call_ended(repo: &TestRepo, call: &str) {
     let response = send_control_request(
         &socket,
         &ControlRequest::BashSnapshotQuery {
+            repo_work_dir: None,
             session_id: "zcode-session".to_string(),
             tool_use_id: call.to_string(),
             expected_started_at_ns: None,
@@ -871,15 +850,15 @@ fn test_zcode_complex_cancel_restart_and_duplicate_hooks_are_safe() {
         "cwd":repo.canonical_path(),"traceId":"trace","turnId":"turn","toolCallId":"resumed",
         "toolName":"Edit","toolInput":{"file_path":file}})
     };
-    source.send_receipt_only(&repo, input("PreToolUse"));
+    source.submit_input(&repo, input("PreToolUse")).unwrap();
     fs::write(
         &file,
         "// original\nUNCERTAIN CANCELLED FRAGMENT\nRECOVERED AI SUCCESS\n",
     )
     .unwrap();
     source.hook(&repo, "PostToolUse", Some("resumed"), Some(&file));
-    source.send_receipt_only(&repo, input("PostToolUse"));
-    source.send_receipt_only(&repo, input("PostToolUse"));
+    source.submit_input(&repo, input("PostToolUse")).unwrap();
+    source.submit_input(&repo, input("PostToolUse")).unwrap();
     repo.stage_all_and_commit("Recovery and duplicate receipts preserve exact provenance")
         .unwrap();
     assert_zcode_lines(
@@ -1052,6 +1031,7 @@ fn test_zcode_cancelled_without_failure_hook_live_and_restart_never_infers_ai_fr
             let response = git_ai::daemon::send_control_request(
                 &repo.daemon_control_socket_path(),
                 &ControlRequest::BashSnapshotQuery {
+                    repo_work_dir: None,
                     session_id: "zcode-session".into(),
                     tool_use_id: "cancelled-no-hook".into(),
                     expected_started_at_ns: Some(pre_ns as u128),

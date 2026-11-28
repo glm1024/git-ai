@@ -1108,6 +1108,7 @@ mod tests {
             ]),
         };
         DeferredCheckpointJobSpec {
+            ordering_base: Some(base_commit.to_string()),
             job_key: job_key.to_string().repeat(64),
             repo_identity: repo_identity.to_string(),
             repository_workdir: workdir.to_string_lossy().to_string(),
@@ -1149,17 +1150,17 @@ mod tests {
         let blocked_spec = repair_spec('a', repo_identity, &workdir, &base_commit, "call-1");
         let later_spec = repair_spec('b', repo_identity, &workdir, &base_commit, "call-2");
         enqueue_on_connection(&mut conn, &blocked_spec, 1).unwrap();
+        enqueue_on_connection(&mut conn, &later_spec, 1).unwrap();
         let claimed = claim_specific_on_connection(&mut conn, &blocked_spec.job_key, 2, 600)
             .unwrap()
             .unwrap();
         mark_blocked_on_connection(
-            &mut conn,
+            &conn,
             &claimed,
             "Evidence error: INITIAL missing persisted file snapshot for tracked.txt",
             3,
         )
         .unwrap();
-        enqueue_on_connection(&mut conn, &later_spec, 4).unwrap();
         assert_eq!(count_outstanding_on_connection(&mut conn).unwrap(), 2);
 
         let plan = manual_repair_plan_on_connection(&mut conn, &blocked_spec.job_key).unwrap();
@@ -1365,7 +1366,7 @@ mod tests {
         let claimed = claim_specific_on_connection(&mut conn, &blocked.job_key, 2, 600)
             .unwrap()
             .unwrap();
-        mark_blocked_on_connection(&mut conn, &claimed, reason, 3).unwrap();
+        mark_blocked_on_connection(&conn, &claimed, reason, 3).unwrap();
         let plan = manual_repair_plan_on_connection(&mut conn, &blocked.job_key).unwrap();
         (conn, blocked, plan)
     }
@@ -1505,7 +1506,7 @@ mod tests {
             'e',
             "missing-repo-identity",
             &missing,
-            &"2".repeat(40),
+            &"3".repeat(40),
             "call-later",
         );
         enqueue_on_connection(&mut conn, &later, 4).unwrap();
@@ -1583,7 +1584,7 @@ mod tests {
             'f',
             "missing-repo-identity",
             &missing,
-            &"2".repeat(40),
+            &"3".repeat(40),
             "call-arrived-after-preview",
         );
         enqueue_on_connection(&mut conn, &later, 4).unwrap();

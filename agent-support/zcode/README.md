@@ -18,12 +18,12 @@ The registered events are:
 Each hook executes the absolute installed Git AI binary with separate arguments:
 
 ```text
-checkpoint zcode --strict-errors --hook-input stdin
+checkpoint zcode --agent-hook --hook-input stdin
 ```
 
-Hooks use `type: process`, `timeoutMs: 30000`, and no asynchronous setting. The process arguments preserve paths containing spaces without shell quoting. Strict errors report capture failures; actual ZCode blocking behavior, timeouts, cancellation, and tool path rewriting require validation in a real new session.
+Hooks use `type: process`, `timeoutMs: 30000`, and separate arguments to preserve paths containing spaces. A running Git AI hook reports capture failures on stderr and exits successfully so ZCode can continue. ZCode controls the outcome if it cannot launch the hook or terminates the process itself.
 
-The CLI's checkpoint receipt acknowledges transport acceptance. The daemon subsequently admits and applies the durable job asynchronously; a receipt is not proof that attribution succeeded. Use the existing `git-ai await` diagnostics to confirm processing. Invalid pairing, scope changes and attempts to revive failed calls are rejected during admission and cannot create AI attribution.
+The hook waits for local checkpoint application, including its queued metrics. A missing pre, a scope mismatch or a failed tool call cannot produce a successful AI checkpoint. For diagnostics, replacing `--agent-hook` with `--strict-errors` also returns a nonzero exit on capture failure.
 
 Installation preserves unrelated user settings and hooks, and deduplicates only `process` commands whose executable is `git-ai`/`git-ai.exe` and whose first arguments are `checkpoint zcode`. Uninstallation removes only those hooks and leaves the global enabled state intact. If existing hooks are disabled, or the global enabled flag is absent while hooks already exist, installation stops with a diagnostic and preserves the configuration. Enable the intended hook set explicitly before retrying; installation must not enable unrelated disabled hooks as a side effect.
 

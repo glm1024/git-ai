@@ -24,10 +24,11 @@
  */
 
 import type { Plugin } from "@opencode/plugin"
-import { spawn } from "child_process"
+import { execFile, spawn } from "child_process"
+import { promisify } from "util"
 import { createHash } from "crypto"
-import { readFile, stat } from "fs/promises"
-import { dirname, isAbsolute, join, resolve } from "path"
+import { lstat, open, opendir, readFile, realpath, stat } from "fs/promises"
+import { dirname, isAbsolute, join, resolve, sep } from "path"
 
 // Absolute path to git-ai binary, replaced at install time by `git-ai install-hooks`
 const GIT_AI_BIN = "__GIT_AI_BINARY_PATH__"
@@ -248,27 +249,11 @@ const isMissingPathError = (error: unknown): boolean => {
   return code === "ENOENT" || code === "ENOTDIR"
 }
 
-const reportedErrors = new WeakSet<Error>()
-
-const failClosedHook = <Args extends unknown[]>(
-  label: string,
-  hook: (...args: Args) => Promise<void>,
-): ((...args: Args) => Promise<void>) => {
-  return async (...args) => {
-    try {
-      await hook(...args)
-    } catch (error) {
-      const failure = error instanceof Error ? error : new Error(String(error))
-      try {
-        if (!reportedErrors.has(failure)) {
-          reportedErrors.add(failure)
-          console.error(`[git-ai opencode] ${label}: ${failure.message}`)
-        }
-      } catch {
-        // Reporting must not replace the checkpoint failure that blocks the operation.
-      }
-      throw failure
-    }
+const reportCheckpointFailure = (label: string, error: unknown): void => {
+  try {
+    console.error(`[git-ai opencode] ${label}: ${error instanceof Error ? error.message : String(error)}`)
+  } catch {
+    // A diagnostic must not change the outcome of the agent's tool.
   }
 }
 
@@ -345,6 +330,122 @@ const runCheckpoint = (hookInput: string): Promise<void> => {
   })
 }
 
+const execFileAsync = promisify(execFile)
+
+type HelperWrite = {
+  script: string; scriptDigest: string; file: string; repo: string
+  before: string; after: string
+}
+
+const digestBytes = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex")
+
+// Read a bounded regular file without following a link outside the worktree.
+const boundedFile = async (path: string, limit: number): Promise<Buffer | undefined> => {
+  if (await realpath(path) !== path || !(await stat(path)).isFile()) return
+  const handle = await open(path, "r")
+  try {
+    const metadata = await handle.stat()
+    if (!metadata.isFile() || metadata.size > limit) return
+    const bytes = Buffer.alloc(metadata.size + 1)
+    let count = 0
+    while (count < bytes.length) {
+      const read = await handle.read(bytes, count, bytes.length - count, count)
+      if (!read.bytesRead) break
+      count += read.bytesRead
+    }
+    if (count === metadata.size) return bytes.subarray(0, count)
+  } finally { await handle.close() }
+}
+
+// Only interpret a complete, literal foreground write. Unsupported shell syntax
+// has no write proof. In particular, reading a script never authorizes attributing
+// arbitrary changes in another worktree during the same time window.
+const helperEffect = (source: string, argv: string[]): { path: string; append: boolean; text: string } | undefined => {
+  const commands = source.split("\n").map(line => line.replace(/^[ \t]+|[ \t]+$/g, "")).filter(line => line && !line.startsWith("#"))
+  if (commands.length !== 1 || source.includes("\r") || source.includes("\\\n")) return
+  const match = /^printf[ \t]+'([^']*)'(?:[ \t]+"(\$[1-9])")?[ \t]*(>>?)[ \t]*(?:"([^"]+)"|([a-zA-Z0-9_./-]+))$/.exec(commands[0])
+  if (!match) return
+  const [, format, valueArg, operator, quotedPath, barePath] = match
+  const target = (quotedPath ?? barePath).replace(/\$([1-9])(?!\d)/g, (_, n) => argv[Number(n)-1] ?? "$")
+  if (!target || target.split("/").some((p: string) => !p || p === "." || p === ".." || p.toLowerCase() === ".git")
+      || !/^[\p{L}\p{N} ./_-]+$/u.test(target)) return
+  // Support a single literal format or printf '%s\n' "$N". Never expand
+  // shell expressions or run the helper to find out what it might write.
+  let text: string
+  if (valueArg) {
+    if (format !== "%s" && format !== "%s\\n") return
+    const arg = argv[Number(valueArg.slice(1)) - 1]
+    if (arg === undefined) return
+    text = arg + (format === "%s\\n" ? "\n" : "")
+  } else {
+    if (format.startsWith("-") || format.includes("%") || /\\(?!n)/.test(format)) return
+    text = format.replace(/\\n/g, "\n")
+  }
+  return { path: target, append: operator === ">>", text }
+}
+
+const isLocalShellHelper = (command: string): boolean => /^(?:bash|sh)[ \t]+(?:\.\/)?[\w./-]+\.sh(?:[ \t]|$)/.test(command)
+
+const helperWrite = async (cwd: string, command: string): Promise<HelperWrite | undefined> => {
+  // Literal argv only. Never resolve PATH, substitutions, globs, or options.
+  const invocation = /^(?:bash|sh)[ \t]+((?:\.\/)?[\w./-]+\.sh)((?:[ \t]+(?:[\w./-]+|"[\w ./-]+"|'[\w ./-]+'))*)$/.exec(command)
+  if (!invocation || invocation[1].startsWith("-")) return
+  const argv = Array.from(invocation[2].matchAll(/"([^"]+)"|'([^']+)'|([\w./-]+)/g), m => m[1] ?? m[2] ?? m[3])
+  try {
+    const root = await realpath(cwd)
+    const script = resolve(root, invocation[1])
+    if (!script.startsWith(root + sep)) return
+    const bytes = await boundedFile(script, 65536)
+    if (!bytes) return
+    const effect = helperEffect(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes), argv)
+    const options = { cwd: root, windowsHide: true, timeout: 1500, maxBuffer: 65536 }
+    let candidate = effect?.path
+    if (!candidate) {
+      // A basename in an opaque script's arguments is only a candidate. Check
+      // one identified submodule's index; never walk every child checkout.
+      const names = [...new Set(argv.map(arg => arg.split("/").at(-1)).filter(
+        (name): name is string => !!name && /^[\w .-]+\.[\w-]+$/.test(name),
+      ))]
+      if (!names.length || names.length > 8) return
+      const config = await execFileAsync("git", ["config", "--no-includes", "--file", ".gitmodules",
+        "--null", "--get-regexp", "^submodule\\..*\\.path$"], options)
+      const modules = config.stdout.split("\0").map(row => row.split("\n")[1]).filter(path =>
+        path && !isAbsolute(path) && path.split(/[\\/]/).every(part => part && part !== ".." && part !== "." && part.toLowerCase() !== ".git"))
+      const mentioned = modules.length === 1 ? modules : modules.filter(path =>
+        bytes.includes(Buffer.from(path + "/")) || argv.some(arg => arg.startsWith(path + "/")))
+      if (mentioned.length !== 1) return
+      const directory = resolve(root, mentioned[0])
+      if (!directory.startsWith(root + sep) || await realpath(directory) !== directory) return
+      const files = await execFileAsync("git", ["-C", directory, "ls-files", "-z", "--",
+        ...names.map(name => ":(glob)**/" + name)], options)
+      const matches = files.stdout.split("\0").filter(Boolean)
+      if (matches.length !== 1) return
+      candidate = mentioned[0] + "/" + matches[0]
+    }
+    const file = resolve(root, candidate)
+    if (!file.startsWith(root + sep)) return
+    // Check the actual initialized worktree and its Git link. An arbitrary
+    // nested checkout or a deinitialized directory cannot receive this proof.
+    const identity = await execFileAsync("git", ["-C", dirname(file), "rev-parse",
+      "--show-toplevel", "--show-superproject-working-tree"], options)
+    const [checkout, parent] = identity.stdout.trimEnd().split(/\r?\n/)
+    if (!checkout || !parent || await realpath(parent) !== root) return
+    const repo = await realpath(checkout)
+    if (!file.startsWith(repo + sep)) return
+    const original = await boundedFile(file, 1024 * 1024).catch(async error => {
+      if (!effect || errorCode(error) !== "ENOENT" || await realpath(dirname(file)) !== dirname(file)) return
+      // A new file starts empty. A dangling link has its own directory entry.
+      const absent = await lstat(file).then(() => false, e => errorCode(e) === "ENOENT")
+      return absent ? Buffer.alloc(0) : undefined
+    })
+    if (!original || original.includes(0)) return
+    const before = digestBytes(original)
+    const result = effect && Buffer.from(effect.text)
+    const after = result && effect ? digestBytes(effect.append ? Buffer.concat([original, result]) : result) : before
+    return { script, scriptDigest: digestBytes(bytes), file, repo, before, after }
+  } catch { return }
+}
+
 const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boolean) => void = () => {}) => {
   const { worktree, directory } = ctx
   const defaultCwd = worktree || directory || process.cwd()
@@ -358,6 +459,7 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
     toolName: string
     toolInput: unknown
     toolCwd: string
+    helper?: HelperWrite
   }>()
   const nonGitCalls = new Map<string, string>()
 
@@ -392,19 +494,29 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
     pendingBytes -= call.bytes
     onPendingChange(!disposed && reservations.size > 0)
   }
-  const terminal = (sessionID: string, callID?: string, messageID?: string): void => {
+  const closeAcceptedCall = async (key: string, call: Reservation): Promise<void> => {
+    const info = pendingCalls.get(key)
+    release(key, call)
+    if (!info) return
+    const [, callID] = JSON.parse(key) as [string, string]
+    for (const cwd of info.repoDirs) {
+      try {
+        await runCheckpoint(JSON.stringify({ hook_event_name: "ToolCallClosed", session_id: info.sessionID, tool_use_id: callID, cwd }))
+      } catch (error) { reportCheckpointFailure("could not record closed tool call", error) }
+    }
+  }
+  const terminal = async (sessionID: string, callID?: string, messageID?: string): Promise<void> => {
     for (const [key, call] of reservations) {
       if (call.sessionID !== sessionID || (callID !== undefined && key !== pendingCallKey(sessionID, callID))
         || (messageID !== undefined && call.messageID !== messageID)) continue
       call.cancelled = true
-      // Do not permit late post hooks to reconstruct a deliberately retired call.
       retireFailed(key)
-      if (call.phase === "ready") release(key, call)
+      if (call.phase === "ready") await closeAcceptedCall(key, call)
     }
   }
-  const dispose = (): void => {
+  const dispose = async (): Promise<void> => {
     disposed = true
-    for (const call of reservations.values()) terminal(call.sessionID)
+    for (const call of reservations.values()) await terminal(call.sessionID)
   }
 
   const nearestExistingDirectory = async (pathHint: string): Promise<string | null> => {
@@ -488,6 +600,30 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
     return null
   }
 
+  // A shell launched from a multi-repo workspace can cd, redirect, or use
+  // git -C in a child checkout. Freeze only child roots actually named in the
+  // command. A repo name selects where to take snapshots, never who wrote a line.
+  const bashRepositories = async (cwd: string, command: string): Promise<string[]> => {
+    const own = await findGitRepo(cwd)
+    const roots: string[] = own ? [own] : []
+    if (!command || !cwd || isLocalShellHelper(command)) return roots
+    const entries = await opendir(cwd)
+    const flags = process.platform === "win32" ? "i" : ""
+    for await (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue
+      const literal = entry.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      // A path component or a directory operand. A bare word in prose/output
+      // is not enough to widen a Bash snapshot into a neighbouring checkout.
+      const path = `(?:^|[\\s/'"\\\\=;(<>|&])${literal}[/\\\\]`
+      const directoryArg = `(?:^|[\\s;(;&|])(?:cd|pushd|-C)\\s+['"]?(?:\\.[/\\\\])?${literal}(?=$|['"\\s;&|)])`
+      if (!new RegExp(path + "|" + directoryArg, flags).test(command)) continue
+      const child = join(cwd, entry.name)
+      if (await hasGitMetadata(child)) roots.push(child)
+      if (roots.length > 16) throw new Error("Bash checkpoint covers more than 16 repositories")
+    }
+    return roots.sort()
+  }
+
   const resolveGitFileScope = async (filePaths: string[]): Promise<GitFileScope> => {
     const scopedFilePaths: string[] = []
     const repoDirs = new Set<string>()
@@ -568,8 +704,7 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
   }
 
   const hooks = {
-    "tool.execute.before": failClosedHook(
-      "pre-tool checkpoint failed",
+    "tool.execute.before":
       async (input: ToolHookInput, output?: { args?: unknown }) => {
         const toolName = hookString(input.tool)
         const isTrackedEdit = isEditTool(toolName)
@@ -594,42 +729,45 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
         if (pendingCalls.has(callKey) || nonGitCalls.has(callKey)) {
           throw new Error(`duplicate tracked tool call identity for session ${sessionID} and call ${callID}`)
         }
-        const repoDir = isTrackedEdit
-          ? gitScope?.repoDirs[0] ?? null
-          // The resolved tool cwd is authoritative for Bash. Falling back to
-          // the plugin process/default cwd would snapshot an unrelated repo
-          // when an explicit non-Git workdir was requested.
-          : await findGitRepo(toolCwd)
-        if (!repoDir) {
-          // Editing outside Git is intentionally out of scope. Remember the
-          // correlation so the matching after-hook is not mistaken for data loss.
+        const command = hookString(asRecord(toolInput)?.command)
+        const helper = isTrackedBash ? await helperWrite(toolCwd, command) : undefined
+        const repoDirs = helper ? [helper.repo] : isTrackedEdit ? gitScope!.repoDirs : await bashRepositories(toolCwd, command)
+        if (!repoDirs.length) {
           nonGitCalls.set(callKey, toolName)
           return
         }
 
-        const hookInput = JSON.stringify({
-          hook_event_name: "PreToolUse",
-          session_id: sessionID,
-          tool_use_id: callID,
-          cwd: repoDir,
-          tool_name: toolName,
-          tool_input: toolInput,
-          ...(gitScope ? { git_ai_file_paths: gitScope.filePaths } : {}),
-        })
-        await runCheckpoint(hookInput)
+        // Edit requests already carry every explicit path and the CLI splits
+        // them by repo. Bash needs an independent before/after snapshot per root.
+        const acknowledged: string[] = []
+        for (const cwd of isTrackedEdit ? repoDirs.slice(0, 1) : repoDirs) {
+          const hookInput = JSON.stringify({
+            hook_event_name: "PreToolUse", session_id: sessionID, tool_use_id: callID,
+            cwd, tool_name: toolName,
+            tool_input: toolInput,
+            ...(gitScope ? { git_ai_file_paths: gitScope.filePaths } : {}),
+            ...(helper ? { git_ai_file_paths: [helper.file], git_ai_helper: { script: helper.scriptDigest, before: helper.before, after: helper.after } } : {}),
+          })
+          try {
+            await runCheckpoint(hookInput)
+            acknowledged.push(cwd)
+          } catch (error) {
+            if (repoDirs.length === 1 || isTrackedEdit) throw error
+            reportCheckpointFailure(`pre-tool checkpoint failed in ${cwd}`, error)
+          }
+        }
+        if (!acknowledged.length) throw new Error("Bash checkpoints failed in every referenced repository")
         pendingCalls.set(callKey, {
-          repoDirs: gitScope?.repoDirs ?? [repoDir],
+          repoDirs: isTrackedEdit ? repoDirs : acknowledged,
           filePaths: gitScope?.filePaths ?? [],
           sessionID,
           toolName,
           toolInput,
-          toolCwd,
+          toolCwd, helper,
         })
       },
-    ),
 
-    "tool.execute.after": failClosedHook(
-      "post-tool checkpoint failed",
+    "tool.execute.after":
       async (input: ToolHookInput, output?: { metadata?: unknown }) => {
         const toolName = hookString(input.tool)
         if (!isEditTool(toolName) && !isBashTool(toolName)) {
@@ -693,39 +831,38 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
           }
         }
 
-        const repoDir = isEditTool(toolName)
-          ? gitScope?.repoDirs[0] ?? null
-          : await findGitRepo(toolCwd)
-        if (!repoDir) {
-          if (callInfo) {
-            throw new Error(`post-tool checkpoint lost the acknowledged repository scope for ${callID}`)
+        const helper = callInfo?.helper ?? (!callInfo && isBashTool(toolName)
+          ? await helperWrite(toolCwd, hookString(asRecord(postToolInput)?.command)) : undefined)
+        const repoDirs = helper ? [helper.repo] : gitScope ? gitScope.repoDirs.slice(0, 1)
+          : callInfo?.repoDirs ?? await bashRepositories(toolCwd, hookString(asRecord(postToolInput)?.command))
+        let lastFailure: unknown
+        for (const cwd of repoDirs) {
+          try {
+            if (!gitScope && !(await hasGitMetadata(cwd))) {
+              throw new Error(`post-tool checkpoint lost the acknowledged repository scope for ${callID}`)
+            }
+            const script = helper && await boundedFile(helper.script, 65536).catch(() => undefined)
+            const exit = asRecord(output?.metadata)?.exit
+            const target = helper && await realpath(helper.file).catch(() => undefined)
+            const scriptDigest = script && target === helper?.file && (exit === undefined || exit === 0)
+              ? digestBytes(script) : "unverified"
+            const hookInput = JSON.stringify({
+              hook_event_name: "PostToolUse", session_id: sessionID, tool_use_id: callID,
+              cwd, tool_name: toolName,
+              tool_input: toolInput,
+              ...(gitScope ? { git_ai_file_paths: gitScope.filePaths } : {}),
+              ...(helper ? { git_ai_file_paths: [helper.file], git_ai_helper: { script: scriptDigest, after: callInfo?.helper?.scriptDigest === scriptDigest ? helper.after : undefined } } : {}),
+            })
+            await runCheckpoint(hookInput)
+          } catch (error) {
+            if (repoDirs.length === 1) throw error
+            lastFailure = error
+            reportCheckpointFailure(`post-tool checkpoint failed in ${cwd}`, error)
           }
-          // A matching pre may have run in another plugin process. Re-resolving
-          // from the after-hook is the correctness path; genuinely non-Git
-          // edits remain intentionally out of scope.
-          return
         }
-        if (callInfo && isBashTool(toolName)
-          && (callInfo.repoDirs.length !== 1 || callInfo.repoDirs[0] !== repoDir)) {
-          throw new Error(
-            `post-tool checkpoint repository scope changed for ${callID}`
-            + `; expected: ${callInfo.repoDirs.join(", ")}; received: ${repoDir}`,
-          )
-        }
-
-        const hookInput = JSON.stringify({
-          hook_event_name: "PostToolUse",
-          session_id: sessionID,
-          tool_use_id: callID,
-          cwd: repoDir,
-          tool_name: toolName,
-          tool_input: toolInput,
-          ...(gitScope ? { git_ai_file_paths: gitScope.filePaths } : {}),
-        })
-        await runCheckpoint(hookInput)
+        if (lastFailure) throw lastFailure
         pendingCalls.delete(callKey)
       },
-    ),
   }
   const ownString = (value: string): string => Buffer.from(value, "utf16le").toString("utf16le")
   const prepareBefore = (event: CheckpointEvent): Promise<void> => {
@@ -736,7 +873,12 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
     const callID = ownString(hookString(event.callID))
     if (!sessionID || !callID) throw new Error("tracked tool call is missing callID or sessionID")
     const key = pendingCallKey(sessionID, callID)
-    if (reservations.has(key)) throw new Error("duplicate tracked tool call identity")
+    const digest = callDigest(key)
+    if (reservations.has(key) || retiredCalls.has(digest) || completedCalls.has(digest)) {
+      // Both edits may run, so a shared identity can no longer prove either post.
+      terminal(sessionID, callID)
+      throw new Error("duplicate tracked tool call identity")
+    }
     const toolCwd = ownString(resolveCwd(extractToolCwd(asRecord(event.toolInput))))
     const input = asRecord(event.toolInput)
     const command = hookString(input?.command ?? input?.cmd)
@@ -749,15 +891,13 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
       throw new Error("Checkpoint capacity limit reached")
     }
     const call: Reservation = { sessionID, messageID: ownString(hookString(event.messageID)), bytes, phase: "pre", cancelled: false }
-    retiredCalls.delete(callDigest(key))
-    completedCalls.delete(callDigest(key))
     reservations.set(key, call)
     pendingBytes += bytes
     onPendingChange(true)
     return (async () => {
       try {
         await hooks["tool.execute.before"]({ tool: ownString(toolName), sessionID, callID, args: toolInput, cwd: toolCwd })
-        if (call.cancelled) release(key, call)
+        if (call.cancelled) await closeAcceptedCall(key, call)
         else call.phase = "ready"
       } catch (error) {
         retireFailed(key)
@@ -768,19 +908,20 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
   }
   // Canonicalize before suspending so large patch bodies never remain in
   // an async hook frame while repository inspection/checkpoint IO is pending.
-  const reportPreFailure = (error: unknown): never => {
-    const failure = error instanceof Error ? error : new Error(String(error))
-    if (!reportedErrors.has(failure)) {
-      reportedErrors.add(failure)
-      try { console.error(`[git-ai opencode] pre-tool checkpoint failed: ${failure.message}`) } catch {}
-    }
-    throw failure
-  }
+  const reportPreFailure = (error: unknown): void => reportCheckpointFailure("pre-tool checkpoint failed", error)
   const before = (event: CheckpointEvent): Promise<void> => {
     try { return prepareBefore(event).catch(reportPreFailure) }
-    catch (error) { return Promise.reject(error).catch(reportPreFailure) }
+    catch (error) {
+      // Size, capacity and identity checks can fail before a reservation exists.
+      // The host will still run this edit; its post must not reconstruct a pre.
+      const sessionID = hookString(event.sessionID)
+      const callID = hookString(event.callID)
+      if (sessionID && callID) retireFailed(pendingCallKey(sessionID, callID))
+      reportPreFailure(error)
+      return Promise.resolve()
+    }
   }
-  const after = failClosedHook("post-tool checkpoint failed", async (event: CheckpointEvent) => {
+  const after = async (event: CheckpointEvent): Promise<void> => {
     if (!isEditTool(hookString(event.tool)) && !isBashTool(hookString(event.tool))) return
     if (disposed) return
     const sessionID = hookString(event.sessionID)
@@ -788,19 +929,24 @@ const createGitAiPlugin = (ctx: V1PluginContext, onPendingChange: (active: boole
     const key = pendingCallKey(sessionID, callID)
     if (retiredCalls.has(callDigest(key)) || completedCalls.has(callDigest(key))) return
     const call = reservations.get(key)
-    if (!call && reconstructionBlocked) throw new Error("checkpoint recovery capacity exceeded; restart plugin before recovering an unmatched completion")
+    if (!call && reconstructionBlocked) {
+      reportCheckpointFailure("post-tool checkpoint failed", "checkpoint recovery capacity exceeded for an unmatched completion")
+      return
+    }
     if (call && (call.cancelled || call.phase !== "ready" || call.messageID !== hookString(event.messageID))) return
     if (call) call.phase = "post"
     try {
       await hooks["tool.execute.after"]({ tool: event.tool, sessionID, callID, args: event.toolInput }, { metadata: event.metadata })
-      if (call) release(key, call)
       complete(key)
     } catch (error) {
-      // Keep acknowledged scope for a post-checkpoint retry.
-      if (call) call.phase = "ready"
-      throw error
+      // The daemon can retry a durable snapshot. A later hook would read a
+      // different working tree, potentially attributing an unrelated edit.
+      retireFailed(key)
+      reportCheckpointFailure("post-tool checkpoint failed", error)
+    } finally {
+      if (call) release(key, call)
     }
-  })
+  }
   return { before, after, terminal, dispose }
 }
 
@@ -837,9 +983,9 @@ export const GitAiPlugin: Plugin.Plugin = {
             if (current.signal.aborted) break
             const data = asRecord(event.data)
             const sessionID = hookString(data?.sessionID)
-            if (event.type === "session.deleted") terminal(sessionID)
+            if (event.type === "session.deleted") await terminal(sessionID)
             else if (event.type === "session.tool.success" || event.type === "session.tool.failed") {
-              terminal(sessionID, hookString(data?.id), hookString(data?.assistantMessageID))
+              await terminal(sessionID, hookString(data?.id), hookString(data?.assistantMessageID))
             }
           }
         })().catch((error) => debugLog("lifecycle subscription failed", error)).finally(() => {
@@ -855,8 +1001,7 @@ export const GitAiPlugin: Plugin.Plugin = {
         // The SDK invokes after for both completed and error outcomes. A
         // cancelled/failed tool must never turn its pre baseline into AI edits.
         if (event.status !== "completed") {
-          terminal(event.sessionID, event.id, event.messageID)
-          return
+          return terminal(event.sessionID, event.id, event.messageID)
         }
         return after({
           tool: event.tool, sessionID: event.sessionID, callID: event.id,
@@ -866,7 +1011,7 @@ export const GitAiPlugin: Plugin.Plugin = {
       return () => {
         controller?.abort()
         controller = undefined
-        dispose()
+        return dispose()
       }
     } catch (error) {
       throw error
@@ -899,12 +1044,12 @@ export const GitAiPluginV1 = (ctx?: V1PluginContext) => {
   return {
     event: async ({ event }: { event: { type?: string; properties?: Record<string, unknown> } }) => {
       const properties = event.properties
-      if (event.type === "session.deleted") terminal(hookString(asRecord(properties?.info)?.id))
+      if (event.type === "session.deleted") await terminal(hookString(asRecord(properties?.info)?.id))
       if (event.type === "message.part.updated") {
         const part = asRecord(properties?.part)
         const state = asRecord(part?.state)
         if (part?.type === "tool" && (state?.status === "completed" || state?.status === "error")) {
-          terminal(hookString(part.sessionID), hookString(part.callID))
+          await terminal(hookString(part.sessionID), hookString(part.callID))
         }
       }
     },

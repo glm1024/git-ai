@@ -742,6 +742,19 @@ pub fn spawn_telemetry_worker() -> DaemonTelemetryWorkerHandle {
     spawn_metrics_metadata_backfill(telemetry_runtime);
     spawn_token_bucket_repair(telemetry_runtime);
 
+    // Evidence can become ready while a network flush is asleep or retrying.
+    // Finish it independently, without delaying uploads or the checkpoint actor.
+    telemetry_runtime.spawn(async {
+        loop {
+            crate::metrics::commit_evidence::READY.notified().await;
+            if let Err(error) =
+                tokio::task::spawn_blocking(|| crate::metrics::commit_evidence::process_ready(16))
+                    .await
+            {
+                tracing::warn!(%error, "commit evidence worker panicked");
+            }
+        }
+    });
     telemetry_runtime.spawn(metrics_persist_loop(metrics_persist_rx));
     telemetry_runtime.spawn(async move {
         telemetry_flush_loop(

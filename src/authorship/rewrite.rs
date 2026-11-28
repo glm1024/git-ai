@@ -687,6 +687,7 @@ fn post_squash_resolution_working_log(
                 compute_stats: false,
                 recover_attribution: false,
                 commit_source: None,
+                observed_branch: None,
             },
             move |resolution_log| {
                 Ok(
@@ -871,6 +872,36 @@ fn shift_authorship_notes_with_existing_mode(
     notes_api::write_notes_batch(repo, &all_writes)?;
 
     Ok(all_writes)
+}
+
+/// An amend may replace a commit whose confirmed working-log entries only
+/// exist in its durable pending note. Shift those entries through the real diff.
+pub(crate) fn merge_pending_amend_source(
+    repo: &Repository,
+    old: &str,
+    new: &str,
+    source: &str,
+    target: &str,
+) -> Result<String, GitAiError> {
+    let parse = |note: &str| {
+        AuthorshipLog::deserialize_from_string(note)
+            .map_err(|e| GitAiError::EvidenceError(e.to_string()))
+    };
+    let mut merged = HashMap::from([(new.to_string(), parse(target)?)]);
+    let diff = compute_diff_trees_batch(repo, &[(old.to_owned(), new.to_owned())])?;
+    if diff.len() != 1 {
+        return Err(GitAiError::Generic(
+            "could not read the amended commit diff".into(),
+        ));
+    }
+    let pending = PendingShift {
+        new_sha: new.to_string(),
+        log: parse(source)?,
+    };
+    apply_chunk_shifts(&mut merged, diff, &mut std::iter::once(pending));
+    merged[new]
+        .serialize_to_string()
+        .map_err(|e| GitAiError::Generic(e.to_string()))
 }
 
 fn merge_authorship_logs(target: &mut AuthorshipLog, source: &AuthorshipLog) {

@@ -12,6 +12,10 @@ pub enum ControlRequest {
     Ping,
     #[serde(rename = "checkpoint.run")]
     CheckpointRun { body_bytes: u64 },
+    /// Strict hooks may proceed only after their own repository-side effects finish.
+    /// A distinct method makes older daemons reject the request before its body is sent.
+    #[serde(rename = "checkpoint.run_applied")]
+    CheckpointRunApplied { body_bytes: u64 },
     /// Durably enroll usage before the next model call, without requiring edits.
     #[serde(rename = "agent_session.activity")]
     AgentSessionActivity {
@@ -75,8 +79,17 @@ pub enum ControlRequest {
     },
     #[serde(rename = "bash_session.query")]
     BashSessionQuery { repo_work_dir: String },
+    #[serde(rename = "checkpoint.call_closed")]
+    CheckpointCallClosed {
+        cwd: String,
+        session: String,
+        call: String,
+        integration: String,
+    },
     #[serde(rename = "bash_snapshot.query")]
     BashSnapshotQuery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_work_dir: Option<String>,
         session_id: String,
         tool_use_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
