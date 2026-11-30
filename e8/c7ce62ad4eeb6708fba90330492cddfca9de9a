@@ -1,0 +1,31 @@
+Cargo.toml
+  s_41c1cfd6d29fa7::t_685467621adab0 3
+flake.nix
+  s_41c1cfd6d29fa7::t_685467621adab0 39
+产品业务.md
+  s_41c1cfd6d29fa7::t_685467621adab0 63
+构建方法.md
+  s_41c1cfd6d29fa7::t_685467621adab0 29,40,56-57
+Cargo.lock
+  s_41c1cfd6d29fa7::t_3e8b7dc0fb5de6 1069
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "development:1.7.6.1",
+  "base_commit_sha": "e8c7ce62ad4eeb6708fba90330492cddfca9de9a",
+  "prompts": {},
+  "sessions": {
+    "s_41c1cfd6d29fa7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22a14-f1fb-7673-8005-8761ba20b016",
+        "model": "gpt-6.2-sol"
+      },
+      "trace_models": {
+        "t_3e8b7dc0fb5de6": "gpt-6.2-sol",
+        "t_685467621adab0": "gpt-6.2-sol"
+      },
+      "human_author": "markMe1024 <com.mark.yu2015@gmail.com>"
+    }
+  }
+}
